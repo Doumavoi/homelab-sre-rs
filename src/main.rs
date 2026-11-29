@@ -60,14 +60,27 @@ fn text_resp(status: StatusCode, ct: &'static str, body: String) -> Response<Ful
 }
 
 async fn run_heartbeat_once(state: &Arc<AppState>) {
+    run_heartbeat(state, None).await
+}
+
+/// `focus` = "<ns>/<name prefix>": only those pods, without the frozen/Pending grace
+/// (chaos test suite: seconds instead of 5-10 min). The timer always passes None.
+async fn run_heartbeat(state: &Arc<AppState>, focus: Option<String>) {
     state
         .metrics
         .heartbeats_total
         .fetch_add(1, Ordering::Relaxed);
 
-    let mut anomalies = state.k8s.scan_anomalies().await;
-    anomalies.extend(state.obs.fetch_firing_alerts().await);
-    anomalies.extend(state.obs.scan_infra_anomalies().await);
+    let mut anomalies;
+    if let Some(f) = &focus {
+        let needle = format!("Pod {f}");
+        anomalies = state.k8s.scan_anomalies_with(true).await;
+        anomalies.retain(|a| a.summary.starts_with(&needle));
+    } else {
+        anomalies = state.k8s.scan_anomalies().await;
+        anomalies.extend(state.obs.fetch_firing_alerts().await);
+        anomalies.extend(state.obs.scan_infra_anomalies().await);
+    }
 
     if anomalies.is_empty() {
         state.metrics.cluster_healthy.store(1, Ordering::Relaxed);
@@ -175,8 +188,13 @@ async fn handle_http(
         }
         // On-demand heartbeat (same code path as the timer), used by the chaos test suite.
         (Method::POST, "/heartbeat") => {
+            let body = req.into_body().collect().await.map(|b| b.to_bytes());
+            let focus = body
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["focus"].as_str().map(str::to_string));
             let st = Arc::clone(&state);
-            tokio::spawn(async move { run_heartbeat_once(&st).await });
+            tokio::spawn(async move { run_heartbeat(&st, focus).await });
             Ok(json_resp(StatusCode::ACCEPTED, json!({"accepted": true})))
         }
         (Method::POST, "/ask") => {

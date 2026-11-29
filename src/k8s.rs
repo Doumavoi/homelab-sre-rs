@@ -55,6 +55,15 @@ fn parse_k8s_time(s: &str) -> Option<u64> {
 
 /// Frozen (Running but not Ready) or stuck Pending pods, which the waiting-reason scan misses.
 fn pod_stuck_reason(p: &Value, now: u64) -> Option<String> {
+    pod_stuck_reason_with(p, now, NOT_READY_GRACE_SECS, PENDING_GRACE_SECS)
+}
+
+fn pod_stuck_reason_with(
+    p: &Value,
+    now: u64,
+    not_ready_grace: u64,
+    pending_grace: u64,
+) -> Option<String> {
     if !p["metadata"]["deletionTimestamp"].is_null() {
         return None; // terminating, not stuck
     }
@@ -69,14 +78,14 @@ fn pod_stuck_reason(p: &Value, now: u64) -> Option<String> {
     match p["status"]["phase"].as_str()? {
         "Running" => {
             let ready = cond("Ready")?;
-            (ready["status"].as_str() == Some("False") && age_of(ready)? >= NOT_READY_GRACE_SECS)
+            (ready["status"].as_str() == Some("False") && age_of(ready)? >= not_ready_grace)
                 .then(|| "NotReady".to_string())
         }
         "Pending" => {
             let since = p["metadata"]["creationTimestamp"]
                 .as_str()
                 .and_then(parse_k8s_time)?;
-            if now.saturating_sub(since) < PENDING_GRACE_SECS {
+            if now.saturating_sub(since) < pending_grace {
                 return None;
             }
             let why = cond("PodScheduled")
@@ -271,6 +280,11 @@ impl K8sClient {
 
     /// Proactive cluster health scan: unhealthy pods, failed jobs, and Degraded ArgoCD apps.
     pub async fn scan_anomalies(&self) -> Vec<Anomaly> {
+        self.scan_anomalies_with(false).await
+    }
+
+    /// `no_grace`: frozen/Pending pods count immediately (test focus only, never the timer).
+    pub async fn scan_anomalies_with(&self, no_grace: bool) -> Vec<Anomaly> {
         let mut anomalies = Vec::new();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -320,7 +334,11 @@ impl K8sClient {
                     }
                 }
                 if reason.is_none() {
-                    reason = pod_stuck_reason(p, now);
+                    reason = if no_grace {
+                        pod_stuck_reason_with(p, now, 0, 0)
+                    } else {
+                        pod_stuck_reason(p, now)
+                    };
                 }
                 if let Some(r) = reason {
                     anomalies.push(Anomaly {

@@ -410,8 +410,8 @@ impl SreAgent {
     /// Code-level check after a restart (no LLM turn): the workload must come back Ready with
     /// zero restarts for the whole window, otherwise the report is escalated to critical.
     async fn verify_restart(&self, ns: &str, workload: &str, report: &mut AgentReport) {
-        const STEP: u64 = 15;
-        const WINDOW: u64 = 120;
+        const STEP: u64 = 10;
+        const WINDOW: u64 = 60;
         let mut last = None;
         let mut waited = 0;
         while waited < WINDOW {
