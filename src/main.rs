@@ -97,12 +97,15 @@ async fn run_heartbeat(state: &Arc<AppState>, focus: Option<String>) {
     let down = unhealthy_workloads(&anomalies); // counted before cooldown filtering
 
     // Filter out anomalies still under alert cooldown to avoid spamming LLM / Discord
+    // A focused (test) heartbeat was asked for these pods explicitly: it still claims the
+    // cooldown (so the timer stays quiet) but is not blocked by an earlier claim.
     let fresh: Vec<_> = anomalies
         .into_iter()
         .filter(|a| {
             state
                 .memory
                 .try_claim_cooldown(&a.fingerprint, state.cfg.alert_cooldown_secs)
+                || focus.is_some()
         })
         .collect();
 
