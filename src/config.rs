@@ -21,6 +21,8 @@ pub struct Config {
     pub cascade_threshold: usize,
     /// Max wait for a restarted workload to become healthy (slow starters: DB, Kafka...).
     pub verify_window_secs: u64,
+    /// DNS server probed each heartbeat (AdGuard, DNS of the LAN and the tailnet).
+    pub dns_probe_server: String,
     pub state_db_path: String,
     pub runbook_path: Option<String>,
 }
@@ -102,6 +104,7 @@ impl Config {
             max_global_restarts_per_hour: env_u64("MAX_GLOBAL_RESTARTS_PER_HOUR", 3) as usize,
             cascade_threshold: env_u64("CASCADE_THRESHOLD", 4) as usize,
             verify_window_secs: env_u64("VERIFY_WINDOW_SECS", 180),
+            dns_probe_server: env_or("DNS_PROBE_SERVER", "192.168.1.18:53"),
             state_db_path: env_or("STATE_DB_PATH", "/data/state.redb"),
             runbook_path: env_opt("RUNBOOK_PATH"),
         }

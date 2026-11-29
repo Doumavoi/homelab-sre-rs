@@ -79,7 +79,12 @@ async fn run_heartbeat(state: &Arc<AppState>, focus: Option<String>) {
     } else {
         anomalies = state.k8s.scan_anomalies().await;
         anomalies.extend(state.obs.fetch_firing_alerts().await);
-        anomalies.extend(state.obs.scan_infra_anomalies().await);
+        anomalies.extend(
+            state
+                .obs
+                .scan_infra_anomalies(&state.cfg.dns_probe_server)
+                .await,
+        );
     }
 
     if anomalies.is_empty() {

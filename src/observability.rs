@@ -5,6 +5,55 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Minimal DNS A query (RD set) — avoids a resolver dependency for one probe.
+fn build_dns_query(id: u16, name: &str) -> Vec<u8> {
+    let mut q = Vec::with_capacity(32);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]); // RD, QDCOUNT=1
+    for label in name.trim_end_matches('.').split('.') {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]); // root, QTYPE=A, QCLASS=IN
+    q
+}
+
+/// (rcode, answer count) of a reply to query `id`; None if not a matching reply.
+fn parse_dns_reply(buf: &[u8], id: u16) -> Option<(u8, u16)> {
+    (buf.len() >= 12 && buf[0..2] == id.to_be_bytes() && buf[2] & 0x80 != 0)
+        .then(|| (buf[3] & 0x0F, u16::from_be_bytes([buf[6], buf[7]])))
+}
+
+/// Ok if `server` answers NOERROR with at least one record; 2 tries, 3 s each.
+async fn dns_probe(server: &str, name: &str) -> Result<(), String> {
+    const RCODES: [&str; 6] = [
+        "NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED",
+    ];
+    let mut last = String::from("pas de réponse");
+    for attempt in 0..2u16 {
+        let id = 0x5352 ^ attempt; // "SR"
+        let sock = tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = sock.send_to(&build_dns_query(id, name), server).await {
+            last = format!("envoi impossible : {e}");
+            continue;
+        }
+        let mut buf = [0u8; 512];
+        match tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await {
+            Ok(Ok(n)) => match parse_dns_reply(&buf[..n], id) {
+                Some((0, answers)) if answers > 0 => return Ok(()),
+                Some((0, _)) => last = "NOERROR sans réponse".into(),
+                Some((rc, _)) => last = RCODES.get(rc as usize).unwrap_or(&"erreur").to_string(),
+                None => last = "réponse invalide".into(),
+            },
+            Ok(Err(e)) => last = e.to_string(),
+            Err(_) => last = "timeout 3 s".into(),
+        }
+    }
+    Err(last)
+}
+
 /// Alertmanager alert (API v2 or webhook payload, same labels/annotations shape) -> Anomaly.
 /// Shared by the heartbeat and the webhook so both claim the same cooldown fingerprint.
 pub fn alert_to_anomaly(a: &Value) -> Option<Anomaly> {
@@ -108,8 +157,8 @@ impl ObsClient {
         out
     }
 
-    /// Proactive infrastructure checks via Prometheus (disk > 90%, SMART failure).
-    pub async fn scan_infra_anomalies(&self) -> Vec<Anomaly> {
+    /// Proactive infrastructure checks: disk > 90%, SMART failure, AdGuard DNS, apiserver/kine.
+    pub async fn scan_infra_anomalies(&self, dns_server: &str) -> Vec<Anomaly> {
         let mut out = Vec::new();
 
         // Disk > 90% on real host mounts
@@ -150,7 +199,61 @@ impl ObsClient {
             }
         }
 
+        // AdGuard = DNS of the whole LAN + tailnet (runbook incident 2026-11-25: SERVFAIL/REFUSED).
+        if let Err(e) = dns_probe(dns_server, "cloudflare.com").await {
+            out.push(Anomaly {
+                fingerprint: format!("dns:{dns_server}:fail"),
+                summary: format!(
+                    "DNS AdGuard ({dns_server}) ne résout plus cloudflare.com : {e}. Tout le LAN et le tailnet perdent Internet. \
+                     Runbook : vérifier l'upstream DoH et les bootstrap dans les logs AdGuard (ns network), puis le compte/abonnement du fournisseur DNS."
+                ),
+            });
+        }
+
+        // kine/SQLite slowness (no apiserver metric here): "Slow SQL" from the k3s journal
+        // (promtail ships only those lines), plus lease failures in operator logs.
+        let slow_sql = self
+            .loki_count(r#"sum(count_over_time({unit="k3s.service"} |= "Slow SQL" [15m]))"#)
+            .await
+            .unwrap_or(0.0);
+        let lease = self
+            .loki_count(
+                r#"sum(count_over_time({namespace=~".+"} |~ "leader election lost|Failed to update lease|failed to renew lease|Handler timeout" [15m]))"#,
+            )
+            .await
+            .unwrap_or(0.0);
+        if slow_sql >= 5.0 || lease > 0.0 {
+            out.push(Anomaly {
+                fingerprint: "apiserver:kine:slow".to_string(),
+                summary: format!(
+                    "Apiserver/kine lent : {slow_sql} « Slow SQL » dans le journal k3s et {lease} erreurs de lease/Handler timeout en 15 min. \
+                     Runbook (incident 2026-11-14) : k3s utilise SQLite (kine) sur le SSD BX500 usé ; state.db fragmenté (VACUUM hors ligne à planifier). \
+                     Ne pas redémarrer les pods touchés : la cause est le stockage de l'apiserver, des redémarrages en masse aggraveraient la lenteur."
+                ),
+            });
+        }
+
         out
+    }
+
+    /// Instant LogQL metric query, summed to one number.
+    async fn loki_count(&self, logql: &str) -> anyhow::Result<f64> {
+        let resp = self
+            .http
+            .get(format!("{}/loki/api/v1/query", self.loki_url))
+            .query(&[("query", logql)])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("loki query failed: HTTP {}", resp.status());
+        }
+        let body: Value = resp.json().await?;
+        Ok(body["data"]["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["value"][1].as_str()?.parse::<f64>().ok())
+            .sum())
     }
 
     pub async fn query_loki(&self, logql: &str, minutes: u64) -> anyhow::Result<String> {
@@ -263,5 +366,26 @@ mod tests {
         assert_eq!(a.fingerprint, alert_to_anomaly(&api).unwrap().fingerprint);
         assert!(!a.summary.contains("abcdef123456"));
         assert!(alert_to_anomaly(&json!({"labels": {"alertname": "Watchdog"}})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+
+    #[test]
+    fn builds_query_and_parses_replies() {
+        let q = build_dns_query(0x1234, "cloudflare.com");
+        assert_eq!(&q[0..2], &[0x12, 0x34]);
+        assert_eq!(&q[12..24], b"\x0acloudflare\x03com\x00".get(0..12).unwrap());
+        // NOERROR with 2 answers
+        let ok = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0];
+        assert_eq!(parse_dns_reply(&ok, 0x1234), Some((0, 2)));
+        // REFUSED (rcode 5), the 2026-11-25 Quad9 failure
+        let refused = [0x12, 0x34, 0x81, 0x85, 0, 1, 0, 0, 0, 0, 0, 0];
+        assert_eq!(parse_dns_reply(&refused, 0x1234), Some((5, 0)));
+        // wrong id, or a query (QR bit unset), is not our reply
+        assert_eq!(parse_dns_reply(&ok, 0x9999), None);
+        assert_eq!(parse_dns_reply(&q, 0x1234), None);
     }
 }

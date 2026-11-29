@@ -122,6 +122,115 @@ fn workload_key(p: &Value) -> String {
     format!("{kind}/{oname}")
 }
 
+/// ArgoCD operation stuck for this long counts as a frozen sync.
+const ARGOCD_STUCK_SECS: u64 = 1200;
+/// Warn this long before a certificate expires (cert-manager renews at 30 days).
+const CERT_EXPIRY_WARN_SECS: u64 = 14 * 86_400;
+
+/// Revisions as a comparable list: multi-source apps use `revisions`, single-source `revision`.
+fn revisions(v: &Value) -> Vec<String> {
+    match v["revisions"].as_array() {
+        Some(a) if !a.is_empty() => a
+            .iter()
+            .filter_map(|r| r.as_str().map(String::from))
+            .collect(),
+        _ => v["revision"]
+            .as_str()
+            .filter(|r| !r.is_empty())
+            .map(String::from)
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Runbook incident 2026-11-14: operation Running for long, pinned on an old revision.
+fn argocd_stuck_sync(app: &Value, now: u64) -> Option<String> {
+    let op = &app["status"]["operationState"];
+    if op["phase"].as_str() != Some("Running") {
+        return None;
+    }
+    let age = now.saturating_sub(parse_k8s_time(op["startedAt"].as_str()?)?);
+    if age < ARGOCD_STUCK_SECS {
+        return None;
+    }
+    let name = app["metadata"]["name"].as_str().unwrap_or("?");
+    let pinned = {
+        let r = revisions(&op["syncResult"]);
+        if r.is_empty() {
+            revisions(&op["operation"]["sync"])
+        } else {
+            r
+        }
+    };
+    let latest = revisions(&app["status"]["sync"]);
+    let msg = op["message"].as_str().unwrap_or("");
+    let stale = !pinned.is_empty() && !latest.is_empty() && pinned != latest;
+    Some(format!(
+        "ArgoCD Application '{name}' : synchro figée, opération Running depuis {} min (retry {}). {}Message : {msg}. \
+         Procédure runbook : comparer .status.operationState.syncResult.revisions à .status.sync.revisions, \
+         puis annuler l'opération (patch operation=null puis status.operationState=null) pour repartir sur la dernière révision.",
+        age / 60,
+        op["retryCount"].as_u64().unwrap_or(0),
+        if stale {
+            format!("Opération épinglée sur {pinned:?} alors que Git est à {latest:?}. ")
+        } else {
+            String::new()
+        }
+    ))
+}
+
+/// Runbook incident 2026-09-12: SealedSecret Synced=False ("already exists and is not managed").
+fn sealedsecret_failure(ss: &Value) -> Option<String> {
+    let c = ss["status"]["conditions"]
+        .as_array()?
+        .iter()
+        .find(|c| c["type"] == "Synced" && c["status"] == "False")?;
+    let ns = ss["metadata"]["namespace"].as_str().unwrap_or("?");
+    let name = ss["metadata"]["name"].as_str().unwrap_or("?");
+    let msg = c["message"].as_str().unwrap_or("");
+    let hint = if msg.contains("not managed") {
+        " Cause connue (runbook) : Secret orphelin sans ownerReference ; supprimer ce Secret puis redémarrer \
+         le contrôleur sealed-secrets (kube-system) pour rafraîchir son cache. Action humaine (l'agent n'a pas accès aux Secrets)."
+    } else {
+        ""
+    };
+    Some(format!(
+        "SealedSecret {ns}/{name} non déchiffré (Synced=False) : {msg}.{hint}"
+    ))
+}
+
+/// Certificate not Ready, or expiring within CERT_EXPIRY_WARN_SECS (renewal not happening).
+fn certificate_problem(c: &Value, now: u64) -> Option<(&'static str, String)> {
+    let ns = c["metadata"]["namespace"].as_str().unwrap_or("?");
+    let name = c["metadata"]["name"].as_str().unwrap_or("?");
+    if let Some(r) = c["status"]["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|x| x["type"] == "Ready" && x["status"] == "False")
+    {
+        let msg = r["message"].as_str().unwrap_or("");
+        return Some((
+            "not-ready",
+            format!(
+                "Certificat {ns}/{name} non prêt : {msg}. Vérifier cert-manager, le webhook DuckDNS et le token/compte DuckDNS (runbook : comptes externes d'abord)."
+            ),
+        ));
+    }
+    let not_after = parse_k8s_time(c["status"]["notAfter"].as_str()?)?;
+    let left = not_after.saturating_sub(now);
+    (left < CERT_EXPIRY_WARN_SECS).then(|| {
+        (
+            "expiring",
+            format!(
+                "Certificat {ns}/{name} expire dans {} jours ({}) : le renouvellement cert-manager ne se fait pas. Vérifier les CertificateRequests/Challenges et le compte DuckDNS.",
+                left / 86_400,
+                c["status"]["notAfter"].as_str().unwrap_or("?")
+            ),
+        )
+    })
+}
+
 /// Distinct workloads with an unhealthy pod (fingerprints `pod:{ns}/{workload}:{reason}`).
 /// Many at once points to a shared cause (DNS, apiserver/kine, disk, node), not N local faults.
 pub fn unhealthy_workloads(anomalies: &[Anomaly]) -> usize {
@@ -383,6 +492,43 @@ impl K8sClient {
                     anomalies.push(Anomaly {
                         fingerprint: format!("argocd:{name}:{health}"),
                         summary: format!("ArgoCD Application '{name}' is {health} (sync={sync})"),
+                    });
+                }
+                if let Some(s) = argocd_stuck_sync(a, now) {
+                    anomalies.push(Anomaly {
+                        fingerprint: format!("argocd:{name}:stuck-sync"),
+                        summary: s,
+                    });
+                }
+            }
+        }
+
+        // 4. SealedSecrets that failed to unseal (runbook: orphan Secret "not managed")
+        if let Ok(list) = self
+            .get_json("/apis/bitnami.com/v1alpha1/sealedsecrets")
+            .await
+        {
+            for ss in list["items"].as_array().into_iter().flatten() {
+                if let Some(s) = sealedsecret_failure(ss) {
+                    let ns = ss["metadata"]["namespace"].as_str().unwrap_or("");
+                    let name = ss["metadata"]["name"].as_str().unwrap_or("");
+                    anomalies.push(Anomaly {
+                        fingerprint: format!("sealedsecret:{ns}/{name}:not-synced"),
+                        summary: s,
+                    });
+                }
+            }
+        }
+
+        // 5. cert-manager Certificates not Ready or close to expiry (DuckDNS wildcard)
+        if let Ok(list) = self.get_json("/apis/cert-manager.io/v1/certificates").await {
+            for c in list["items"].as_array().into_iter().flatten() {
+                if let Some((kind, s)) = certificate_problem(c, now) {
+                    let ns = c["metadata"]["namespace"].as_str().unwrap_or("");
+                    let name = c["metadata"]["name"].as_str().unwrap_or("");
+                    anomalies.push(Anomaly {
+                        fingerprint: format!("cert:{ns}/{name}:{kind}"),
+                        summary: s,
                     });
                 }
             }
@@ -786,6 +932,57 @@ mod tests {
             a("alert:KubePodNotReady:media:sonarr-0"),
         ];
         assert_eq!(unhealthy_workloads(&list), 2);
+    }
+
+    #[test]
+    fn detects_runbook_incidents_argocd_sealedsecret_certificate() {
+        let now = parse_k8s_time("2026-11-29T12:00:00Z").unwrap();
+        let app = |phase: &str, started: &str| {
+            json!({"metadata": {"name": "lakekeeper"}, "status": {
+                "operationState": {"phase": phase, "startedAt": started, "retryCount": 5, "message": "waiting for completion of hook",
+                    "syncResult": {"revisions": ["4.6.2", "aaa"]}},
+                "sync": {"revisions": ["4.6.2", "bbb"]}}})
+        };
+        let s = argocd_stuck_sync(&app("Running", "2026-11-29T11:00:00Z"), now).unwrap();
+        assert!(
+            s.contains("60 min") && s.contains("bbb") && s.contains("operation=null"),
+            "{s}"
+        );
+        assert!(argocd_stuck_sync(&app("Running", "2026-11-29T11:50:00Z"), now).is_none());
+        assert!(argocd_stuck_sync(&app("Succeeded", "2026-11-29T08:00:00Z"), now).is_none());
+
+        let ss = |status: &str, msg: &str| {
+            json!({"metadata": {"namespace": "network", "name": "homarr-secrets"},
+            "status": {"conditions": [{"type": "Synced", "status": status, "message": msg}]}})
+        };
+        let f = sealedsecret_failure(&ss(
+            "False",
+            "failed update: Resource already exists and is not managed by SealedSecret",
+        ))
+        .unwrap();
+        assert!(f.contains("orphelin"), "{f}");
+        assert!(sealedsecret_failure(&ss("True", "")).is_none());
+
+        let cert = |ready: &str, not_after: &str| {
+            json!({"metadata": {"namespace": "traefik", "name": "wildcard-duckdns"},
+            "status": {"conditions": [{"type": "Ready", "status": ready, "message": "DNS-01 failed"}], "notAfter": not_after}})
+        };
+        assert_eq!(
+            certificate_problem(&cert("True", "2027-02-21T10:10:09Z"), now),
+            None
+        );
+        assert_eq!(
+            certificate_problem(&cert("True", "2026-12-05T00:00:00Z"), now)
+                .unwrap()
+                .0,
+            "expiring"
+        );
+        assert_eq!(
+            certificate_problem(&cert("False", "2027-02-21T10:10:09Z"), now)
+                .unwrap()
+                .0,
+            "not-ready"
+        );
     }
 
     #[test]
