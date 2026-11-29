@@ -218,7 +218,9 @@ impl ObsClient {
             .unwrap_or(0.0);
         let lease = self
             .loki_count(
-                r#"sum(count_over_time({namespace=~".+"} |~ "leader election lost|Failed to update lease|failed to renew lease|Handler timeout" [15m]))"#,
+                // pod!~"loki-.*": Loki logs every query it runs, this pattern included, so
+                // without it the detector matched its own previous query (54 hits, live).
+                r#"sum(count_over_time({namespace=~".+", pod!~"loki-.*"} |~ "leader election lost|Failed to update lease|failed to renew lease|Handler timeout" [15m]))"#,
             )
             .await
             .unwrap_or(0.0);
