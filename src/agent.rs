@@ -985,6 +985,29 @@ impl SreAgent {
             }
         }
 
+        // Real test: the model diagnosed a frozen sync correctly but did not act. A frozen sync is
+        // detected and re-verified by the code, so the fix does not need the model's judgement:
+        // the code applies it itself (same guardrails: re-check, cooldown, verification).
+        for app in stuck_apps_in(prompt) {
+            let attempted = actions
+                .iter()
+                .any(|a| a.starts_with(&format!("unstick_argocd_sync {app} ")));
+            if self.argo.is_some() && self.cfg.auto_remediate && !attempted {
+                let out = self
+                    .execute_tool(
+                        "unstick_argocd_sync",
+                        &json!({ "app": app }),
+                        &mut restarted,
+                        &mut unstuck,
+                    )
+                    .await;
+                actions.push(format!(
+                    "unstick_argocd_sync {app} (décidé par le code) → {}",
+                    out.chars().take(160).collect::<String>()
+                ));
+            }
+        }
+
         // Real test (OOM): the model emitted invalid JSON (raw JSON fragments as evidence) and the
         // whole report degraded. Re-ask once under a JSON-schema grammar: valid by construction.
         if parse_report_json(&final_content, trigger, total_tool_calls).is_none() {
@@ -1052,6 +1075,20 @@ fn actions_summary(actions: &[String]) -> String {
     } else {
         actions.join(" ; ")
     }
+}
+
+/// ArgoCD apps reported as frozen in a code-generated anomaly text
+/// ("ArgoCD Application '<app>' : synchro figée, ...").
+fn stuck_apps_in(prompt: &str) -> Vec<String> {
+    prompt
+        .split("ArgoCD Application '")
+        .skip(1)
+        .filter_map(|rest| {
+            let (name, after) = rest.split_once('\'')?;
+            (after.starts_with(" : synchro figée") && crate::k8s::is_valid_k8s_name(name))
+                .then(|| name.to_string())
+        })
+        .collect()
 }
 
 /// llama-server JSON-schema grammar for the final report: the model cannot emit anything else.
@@ -1223,6 +1260,16 @@ mod tests {
                 .len()
                 >= 4
         );
+    }
+
+    #[test]
+    fn finds_frozen_apps_in_detector_text_only() {
+        let p = "Anomalies :
+- ArgoCD Application 'sre-test-hook2' : synchro figée, opération Running depuis 52 min
+- ArgoCD Application 'adguard' is Degraded (sync=Synced)
+- Pod lab/x in abnormal state";
+        assert_eq!(stuck_apps_in(p), vec!["sre-test-hook2".to_string()]);
+        assert!(stuck_apps_in("ArgoCD Application '../etc' : synchro figée").is_empty());
     }
 
     #[test]
