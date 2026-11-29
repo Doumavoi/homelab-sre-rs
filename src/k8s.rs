@@ -438,6 +438,16 @@ impl K8sClient {
             "workload": workload_key(&p),
             "phase": p["status"]["phase"],
             "node": p["spec"]["nodeName"],
+            // Scheduler/kubelet verdicts (e.g. "didn't match Pod's node affinity/selector")
+            "conditions": p["status"]["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| c["status"] != "True")
+                .map(|c| json!({"type": c["type"], "reason": c["reason"], "message": c["message"]}))
+                .collect::<Vec<_>>(),
+            "nodeSelector": p["spec"]["nodeSelector"],
+            "hasAffinity": !p["spec"]["affinity"].is_null(),
             "containers": containers,
             "spec": resources,
             "volumes": volumes,

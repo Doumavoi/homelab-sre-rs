@@ -443,14 +443,26 @@ impl SreAgent {
                 )
             });
             warn!(ns, workload, %state, "restart did not fix the workload");
+            // The code overrides the model's wording: it often claims "résolu" before the check.
             report.severity = "critical".to_string();
+            let title = report
+                .title
+                .trim_end_matches(" résolue")
+                .trim_end_matches(" résolu")
+                .to_string();
+            report.title = format!("ÉCHEC après redémarrage : {title}");
+            report.summary = format!(
+                "[Vérification : la panne revient après redémarrage] {}",
+                report.summary
+            );
             report.action_taken += &format!(
                 " | ÉCHEC de vérification ({waited}s après) : {ns}/{workload} toujours en panne ({state})."
             );
-            report.next_step = format!(
-                "Intervention humaine requise : la panne revient après redémarrage, la cause n'est pas un état passager. {}",
-                report.next_step
-            );
+            report.next_step =
+                "Intervention humaine requise : la panne revient après redémarrage, la cause \
+                n'est pas un état passager. Analyser la cause racine (logs --previous, définition, \
+                dépendances) et corriger via Git ; ne pas relancer de redémarrage."
+                    .to_string();
         }
     }
 
