@@ -242,6 +242,59 @@ fn certificate_problem(c: &Value, now: u64) -> Option<(&'static str, String)> {
     })
 }
 
+/// A cordon this old is no longer a maintenance in progress.
+const NODE_CORDON_GRACE_SECS: u64 = 1800;
+
+/// Real test (cordon + Pending pod): the model read "unschedulable" as "node not Ready".
+/// The cordon is stated by the code, with its age, from the node itself.
+fn node_cordoned(node: &Value, now: u64, grace: u64) -> Option<String> {
+    if node["spec"]["unschedulable"].as_bool() != Some(true) {
+        return None;
+    }
+    let since = node["spec"]["taints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["key"] == "node.kubernetes.io/unschedulable")
+        .and_then(|t| t["timeAdded"].as_str())
+        .and_then(parse_k8s_time);
+    let age = since.map(|s| now.saturating_sub(s)).unwrap_or(u64::MAX);
+    if age < grace {
+        return None;
+    }
+    let name = node["metadata"]["name"].as_str().unwrap_or("?");
+    let ready = node["status"]["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["type"] == "Ready" && c["status"] == "True");
+    Some(format!(
+        "Nœud {name} cordonné (SchedulingDisabled){} et {} : aucun nouveau pod ne peut y démarrer \
+         (ils restent Pending). Oubli après une maintenance ? Si elle est finie : `kubectl uncordon {name}`. \
+         Ne pas redémarrer de pods (ils resteraient Pending) ; décision humaine.",
+        if age == u64::MAX {
+            String::new()
+        } else {
+            format!(" depuis {} min", age / 60)
+        },
+        if ready { "Ready" } else { "NON Ready" }
+    ))
+}
+
+/// The scheduler's own words for a Pending pod (e.g. "0/1 nodes are available: 1 node(s)
+/// were unschedulable"), so the model does not have to paraphrase them.
+fn scheduler_message(p: &Value) -> Option<String> {
+    if p["status"]["phase"].as_str() != Some("Pending") {
+        return None;
+    }
+    p["status"]["conditions"]
+        .as_array()?
+        .iter()
+        .find(|c| c["type"] == "PodScheduled" && c["status"] == "False")?["message"]
+        .as_str()
+        .map(|m| m.chars().take(200).collect())
+}
+
 /// Distinct workloads with an unhealthy pod (fingerprints `pod:{ns}/{workload}:{reason}`).
 /// Many at once points to a shared cause (DNS, apiserver/kine, disk, node), not N local faults.
 pub fn unhealthy_workloads(anomalies: &[Anomaly]) -> usize {
@@ -465,7 +518,12 @@ impl K8sClient {
                         // Per workload, not per pod name: a recreated pod with the same issue
                         // stays in cooldown instead of triggering a new investigation.
                         fingerprint: format!("pod:{ns}/{}:{r}", workload_key(p)),
-                        summary: format!("Pod {ns}/{name} in abnormal state: {r} (phase={phase})"),
+                        summary: format!(
+                            "Pod {ns}/{name} in abnormal state: {r} (phase={phase}){}",
+                            scheduler_message(p)
+                                .map(|m| format!(". Scheduler : « {m} »"))
+                                .unwrap_or_default()
+                        ),
                     });
                 }
             }
@@ -484,6 +542,20 @@ impl K8sClient {
                     anomalies.push(Anomaly {
                         fingerprint: format!("job:{ns}/{name}:failed"),
                         summary: format!("Job {ns}/{name} failed (failed={failed})"),
+                    });
+                }
+            }
+        }
+
+        // 2b. Nodes cordoned for long (forgotten after maintenance: new pods stay Pending).
+        if let Ok(nodes) = self.get_json("/api/v1/nodes").await {
+            let grace = if no_grace { 0 } else { NODE_CORDON_GRACE_SECS };
+            for n in nodes["items"].as_array().into_iter().flatten() {
+                if let Some(s) = node_cordoned(n, now, grace) {
+                    let name = n["metadata"]["name"].as_str().unwrap_or("?");
+                    anomalies.push(Anomaly {
+                        fingerprint: format!("node:{name}:cordoned"),
+                        summary: s,
                     });
                 }
             }
@@ -1021,6 +1093,31 @@ mod tests {
                 .unwrap()
                 .0,
             "not-ready"
+        );
+    }
+
+    #[test]
+    fn states_cordon_and_scheduler_message_as_code_facts() {
+        let now = parse_k8s_time("2026-11-29T17:00:00Z").unwrap();
+        let node = |t: &str| {
+            json!({"metadata": {"name": "media-01"}, "spec": {"unschedulable": true,
+            "taints": [{"key": "node.kubernetes.io/unschedulable", "effect": "NoSchedule", "timeAdded": t}]},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}})
+        };
+        assert!(node_cordoned(&node("2026-11-29T16:50:00Z"), now, 1800).is_none());
+        let s = node_cordoned(&node("2026-11-29T16:00:00Z"), now, 1800).unwrap();
+        assert!(
+            s.contains("60 min")
+                && s.contains("et Ready")
+                && s.contains("kubectl uncordon media-01"),
+            "{s}"
+        );
+        assert!(node_cordoned(&json!({"spec": {}}), now, 0).is_none());
+        let pending = json!({"status": {"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False",
+            "message": "0/1 nodes are available: 1 node(s) were unschedulable."}]}});
+        assert_eq!(
+            scheduler_message(&pending).as_deref(),
+            Some("0/1 nodes are available: 1 node(s) were unschedulable.")
         );
     }
 
