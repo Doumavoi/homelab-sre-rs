@@ -86,7 +86,16 @@ impl SreAgent {
         };
 
         let rem_rule = if self.cfg.auto_remediate {
-            "Tu peux utiliser `restart_pod` ou `delete_failed_job` UNIQUEMENT si le pod/job est réellement bloqué dans un namespace autorisé, jamais pour un bug de configuration."
+            "Tu es AUTONOME pour réparer : si un redémarrage répare, fais-le toi-même avec `restart_pod` (namespace autorisé), sans attendre d'humain.\n\
+             `restart_pod` SUPPRIME le pod : son contrôleur le recrée avec des volumes `emptyDir` NEUFS et des processus neufs.\n\
+             → Redémarre quand l'état fautif est LOCAL AU POD et part avec lui : cache/verrou (lock)/fichier PID/fichier temporaire corrompu \
+             sur un volume `emptyDir` ou `/tmp` (vérifie le type du volume dans `get_pod_status` → `volumes`), processus figé ou deadlock, \
+             pod `NotReady` prolongé alors que ses dépendances vont bien, connexion bloquée. Attention : un `CrashLoopBackOff` causé par un \
+             état dans un `emptyDir` ne se répare PAS tout seul (l'emptyDir survit aux redémarrages de conteneur) : seul `restart_pod` le répare.\n\
+             → Ne redémarre PAS si l'état fautif survivrait (fichier sur un `persistentVolumeClaim` ou `hostPath`) ou si la cause est \
+             dans la définition : variable/secret manquant, mauvaise image ou tag, OOM répété (limite trop basse), sonde mal réglée, \
+             dépendance externe en panne. Dans ces cas : rapport + correctif Git précis.\n\
+             `delete_failed_job` : uniquement pour un Job en échec dont la cause est passagère."
         } else {
             "Mode lecture seule strict : n'exécute aucune action de remédiation."
         };

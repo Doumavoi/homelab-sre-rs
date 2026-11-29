@@ -293,6 +293,28 @@ impl K8sClient {
                     .collect()
             })
             .unwrap_or_default();
+        // Volume type tells the LLM whether bad local state dies with the pod (emptyDir) or not (PVC).
+        let volumes: Vec<Value> = p["spec"]["volumes"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        let name = v["name"].as_str()?;
+                        let kind = v.as_object()?.keys().find(|k| *k != "name")?.clone();
+                        let mounts: Vec<&str> = p["spec"]["containers"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|c| c["volumeMounts"].as_array().into_iter().flatten())
+                            .filter(|m| m["name"].as_str() == Some(name))
+                            .filter_map(|m| m["mountPath"].as_str())
+                            .collect();
+                        (!mounts.is_empty())
+                            .then(|| json!({"name": name, "type": kind, "mountPaths": mounts}))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(json!({
             "namespace": namespace,
             "pod": pod,
@@ -300,6 +322,7 @@ impl K8sClient {
             "node": p["spec"]["nodeName"],
             "containers": containers,
             "spec": resources,
+            "volumes": volumes,
         }))
     }
 
