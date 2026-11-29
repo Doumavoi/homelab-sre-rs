@@ -75,7 +75,11 @@ async fn run_heartbeat(state: &Arc<AppState>, focus: Option<String>) {
 
     let mut anomalies;
     if let Some(f) = &focus {
-        let needle = format!("Pod {f}");
+        // "<ns>/<pod prefix>" targets pods, "argocd/<app>" targets an ArgoCD Application.
+        let needle = match f.strip_prefix("argocd/") {
+            Some(app) => format!("ArgoCD Application '{app}'"),
+            None => format!("Pod {f}"),
+        };
         anomalies = state.k8s.scan_anomalies_with(true).await;
         anomalies.retain(|a| a.summary.starts_with(&needle));
     } else {

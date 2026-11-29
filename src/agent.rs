@@ -649,10 +649,24 @@ impl SreAgent {
         }
         let status = self.k8s.get_pod_status(ns, pod).await?;
         let raw = self.k8s.get_pod_raw(ns, pod).await?;
-        let app = raw["metadata"]["labels"]["app.kubernetes.io/instance"]
+        // Only apps defined in the GitOps repo: an issue there about anything else is noise.
+        let Some(app) = raw["metadata"]["labels"]["app.kubernetes.io/instance"]
             .as_str()
-            .unwrap_or(pod)
-            .to_string();
+            .map(String::from)
+        else {
+            return Ok("Refusé: pod hors chart bjw-s app-template, pas défini dans le repo GitOps : rien à corriger dans Git.".into());
+        };
+        let Some(path) = self
+            .k8s
+            .get_argocd_app(&app)
+            .await
+            .ok()
+            .and_then(|a| crate::gitops::values_file_path(&a))
+        else {
+            return Ok(format!(
+                "Refusé: '{app}' n'est pas une Application ArgoCD du repo GitOps : rien à corriger dans Git."
+            ));
+        };
         let prefix = format!("[homelab-sre] {ns}/{app}:");
         if let Some(url) = gh.open_issue_with_prefix(&prefix).await? {
             return Ok(format!(
@@ -668,6 +682,7 @@ impl SreAgent {
         let title = format!("{prefix} {}", title.chars().take(100).collect::<String>());
         let body = format!(
             "Diagnostic de **homelab-sre** (Qwen3.5-9B local) :\n\n{}\n\n\
+             Fichier à corriger : `{path}`\n\n\
              État du pod `{ns}/{pod}` constaté par le code :\n```json\n{}\n```\n\n\
              _Aucun correctif automatique sûr : à traiter par un humain via Git._",
             redact_secrets(diagnosis),

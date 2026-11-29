@@ -128,6 +128,8 @@ fn workload_key(p: &Value) -> String {
 
 /// ArgoCD operation stuck for this long counts as a frozen sync.
 const ARGOCD_STUCK_SECS: u64 = 1200;
+/// Operation pinned on an old revision while Git has moved on, for this long, is frozen.
+const ARGOCD_STALE_SECS: u64 = 300;
 /// Warn this long before a certificate expires (cert-manager renews at 30 days).
 const CERT_EXPIRY_WARN_SECS: u64 = 14 * 86_400;
 
@@ -154,10 +156,6 @@ pub(crate) fn argocd_stuck_sync(app: &Value, now: u64) -> Option<String> {
         return None;
     }
     let age = now.saturating_sub(parse_k8s_time(op["startedAt"].as_str()?)?);
-    if age < ARGOCD_STUCK_SECS {
-        return None;
-    }
-    let name = app["metadata"]["name"].as_str().unwrap_or("?");
     let pinned = {
         let r = revisions(&op["syncResult"]);
         if r.is_empty() {
@@ -167,8 +165,14 @@ pub(crate) fn argocd_stuck_sync(app: &Value, now: u64) -> Option<String> {
         }
     };
     let latest = revisions(&app["status"]["sync"]);
-    let msg = op["message"].as_str().unwrap_or("");
     let stale = !pinned.is_empty() && !latest.is_empty() && pinned != latest;
+    // Git moved on while the operation stays pinned: the exact incident signal, no need to
+    // wait the full 20 min. Otherwise only a very long operation counts as frozen.
+    if age < ARGOCD_STUCK_SECS && !(stale && age >= ARGOCD_STALE_SECS) {
+        return None;
+    }
+    let name = app["metadata"]["name"].as_str().unwrap_or("?");
+    let msg = op["message"].as_str().unwrap_or("");
     Some(format!(
         "ArgoCD Application '{name}' : synchro figée, opération Running depuis {} min (retry {}). {}Message : {msg}. \
          Procédure runbook : comparer .status.operationState.syncResult.revisions à .status.sync.revisions, \
@@ -970,7 +974,10 @@ mod tests {
             s.contains("60 min") && s.contains("bbb") && s.contains("operation=null"),
             "{s}"
         );
-        assert!(argocd_stuck_sync(&app("Running", "2026-11-29T11:50:00Z"), now).is_none());
+        // Git moved on: pinned on aaa while sync is bbb for 10 min -> frozen before 20 min
+        assert!(argocd_stuck_sync(&app("Running", "2026-11-29T11:50:00Z"), now).is_some());
+        // but not within the first 5 min (a normal sync in progress)
+        assert!(argocd_stuck_sync(&app("Running", "2026-11-29T11:57:00Z"), now).is_none());
         assert!(argocd_stuck_sync(&app("Succeeded", "2026-11-29T08:00:00Z"), now).is_none());
 
         let ss = |status: &str, msg: &str| {
