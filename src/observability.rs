@@ -12,6 +12,7 @@ pub struct ObsClient {
     alertmanager_url: String,
     loki_url: String,
     discord_webhook_url: Option<String>,
+    discord_critical_webhook_url: Option<String>,
 }
 
 impl ObsClient {
@@ -20,6 +21,7 @@ impl ObsClient {
         alertmanager_url: String,
         loki_url: String,
         discord_webhook_url: Option<String>,
+        discord_critical_webhook_url: Option<String>,
     ) -> anyhow::Result<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
@@ -31,6 +33,7 @@ impl ObsClient {
             alertmanager_url: alertmanager_url.trim_end_matches('/').to_string(),
             loki_url: loki_url.trim_end_matches('/').to_string(),
             discord_webhook_url,
+            discord_critical_webhook_url,
         })
     }
 
@@ -196,7 +199,17 @@ impl ObsClient {
         action_taken: &str,
         next_step: &str,
     ) -> anyhow::Result<bool> {
-        let Some(url) = &self.discord_webhook_url else {
+        let is_crit = matches!(severity.to_ascii_lowercase().as_str(), "critical" | "error");
+        let target_url = if is_crit {
+            self.discord_critical_webhook_url
+                .as_ref()
+                .or(self.discord_webhook_url.as_ref())
+        } else {
+            self.discord_webhook_url
+                .as_ref()
+                .or(self.discord_critical_webhook_url.as_ref())
+        };
+        let Some(url) = target_url else {
             return Ok(false);
         };
         let color = match severity.to_ascii_lowercase().as_str() {

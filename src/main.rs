@@ -266,6 +266,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.alertmanager_url.clone(),
         cfg.loki_url.clone(),
         cfg.discord_webhook_url.clone(),
+        cfg.discord_critical_webhook_url.clone(),
     )?;
     let memory = Arc::new(MemoryStore::open(&cfg.state_db_path)?);
     let metrics = Arc::new(SreMetrics::default());

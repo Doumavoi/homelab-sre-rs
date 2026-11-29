@@ -10,6 +10,7 @@ pub struct Config {
     pub alertmanager_url: String,
     pub loki_url: String,
     pub discord_webhook_url: Option<String>,
+    pub discord_critical_webhook_url: Option<String>,
     pub heartbeat_interval_secs: u64,
     pub auto_remediate: bool,
     pub allowed_remediate_namespaces: HashSet<String>,
@@ -59,6 +60,15 @@ impl Config {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let (am_warn, am_crit) = env_opt("ALERTMANAGER_CONFIG_PATH")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|raw| extract_alertmanager_discord_webhooks(&raw))
+            .unwrap_or((None, None));
+
+        let discord_webhook_url = am_warn.or_else(|| env_opt("DISCORD_WEBHOOK_URL"));
+        let discord_critical_webhook_url =
+            am_crit.or_else(|| env_opt("DISCORD_CRITICAL_WEBHOOK_URL"));
+
         Self {
             listen_addr: env_or("LISTEN_ADDR", "0.0.0.0:8080"),
             llm_url: env_or(
@@ -78,7 +88,8 @@ impl Config {
                 "LOKI_URL",
                 "http://loki-gateway.monitoring.svc.cluster.local:80",
             ),
-            discord_webhook_url: env_opt("DISCORD_WEBHOOK_URL"),
+            discord_webhook_url,
+            discord_critical_webhook_url,
             heartbeat_interval_secs: env_u64("HEARTBEAT_INTERVAL_SECS", 900),
             auto_remediate: env_bool("AUTO_REMEDIATE", true),
             allowed_remediate_namespaces,
@@ -88,5 +99,58 @@ impl Config {
             state_db_path: env_or("STATE_DB_PATH", "/data/state.redb"),
             runbook_path: env_opt("RUNBOOK_PATH"),
         }
+    }
+}
+
+/// Parse `discord-warning` and `discord-critical` webhook URLs directly from Alertmanager's YAML.
+fn extract_alertmanager_discord_webhooks(yaml: &str) -> (Option<String>, Option<String>) {
+    let mut current_receiver = "";
+    let mut warning = None;
+    let mut critical = None;
+    for raw_line in yaml.lines() {
+        let line = raw_line.trim();
+        if let Some(name) = line.strip_prefix("- name:") {
+            current_receiver = name.trim().trim_matches(['"', '\'']);
+        } else if let Some(url) = line
+            .strip_prefix("- webhook_url:")
+            .or_else(|| line.strip_prefix("webhook_url:"))
+        {
+            let clean = url.trim().trim_matches(['"', '\'']).to_string();
+            if clean.starts_with("https://discord") {
+                match current_receiver {
+                    "discord-warning" => warning = Some(clean),
+                    "discord-critical" => critical = Some(clean),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (warning, critical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_discord_webhooks_from_alertmanager_yaml() {
+        let sample = r#"
+receivers:
+  - name: discord-critical
+    discord_configs:
+      - webhook_url: https://discord.com/api/webhooks/111/crit
+  - name: discord-warning
+    discord_configs:
+      - webhook_url: https://discord.com/api/webhooks/222/warn
+"#;
+        let (w, c) = extract_alertmanager_discord_webhooks(sample);
+        assert_eq!(
+            w.as_deref(),
+            Some("https://discord.com/api/webhooks/222/warn")
+        );
+        assert_eq!(
+            c.as_deref(),
+            Some("https://discord.com/api/webhooks/111/crit")
+        );
     }
 }
