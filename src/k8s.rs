@@ -166,9 +166,12 @@ pub(crate) fn argocd_stuck_sync(app: &Value, now: u64) -> Option<String> {
     };
     let latest = revisions(&app["status"]["sync"]);
     let stale = !pinned.is_empty() && !latest.is_empty() && pinned != latest;
-    // Git moved on while the operation stays pinned: the exact incident signal, no need to
-    // wait the full 20 min. Otherwise only a very long operation counts as frozen.
-    if age < ARGOCD_STUCK_SECS && !(stale && age >= ARGOCD_STALE_SECS) {
+    // Git moved on while a *failing* operation (already retried, like the lakekeeper hook,
+    // retryCount 5) stays pinned: the incident signal, no need to wait 20 min. A long but healthy
+    // hook (migration, bootstrap: clickhouse/lakekeeper/metaflow/seaweedfs) has no retry and
+    // only counts as frozen after the full 20 min, so the agent does not cut it short.
+    let retried = op["retryCount"].as_u64().unwrap_or(0) >= 1;
+    if age < ARGOCD_STUCK_SECS && !(stale && retried && age >= ARGOCD_STALE_SECS) {
         return None;
     }
     let name = app["metadata"]["name"].as_str().unwrap_or("?");
@@ -978,6 +981,13 @@ mod tests {
         assert!(argocd_stuck_sync(&app("Running", "2026-11-29T11:50:00Z"), now).is_some());
         // but not within the first 5 min (a normal sync in progress)
         assert!(argocd_stuck_sync(&app("Running", "2026-11-29T11:57:00Z"), now).is_none());
+        // a long but healthy hook (no retry) is not cut short before 20 min, even if Git moved on
+        let mut healthy = app("Running", "2026-11-29T11:50:00Z");
+        healthy["status"]["operationState"]["retryCount"] = json!(0);
+        assert!(argocd_stuck_sync(&healthy, now).is_none());
+        let mut healthy_old = app("Running", "2026-11-29T11:30:00Z");
+        healthy_old["status"]["operationState"]["retryCount"] = json!(0);
+        assert!(argocd_stuck_sync(&healthy_old, now).is_some());
         assert!(argocd_stuck_sync(&app("Succeeded", "2026-11-29T08:00:00Z"), now).is_none());
 
         let ss = |status: &str, msg: &str| {
