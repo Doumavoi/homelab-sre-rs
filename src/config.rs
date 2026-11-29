@@ -14,6 +14,8 @@ pub struct Config {
     pub heartbeat_interval_secs: u64,
     pub auto_remediate: bool,
     pub allowed_remediate_namespaces: HashSet<String>,
+    /// "ns/workload-name" never restarted automatically (critical singletons): reported only.
+    pub no_auto_restart: HashSet<String>,
     pub pod_restart_cooldown_secs: u64,
     pub alert_cooldown_secs: u64,
     pub max_global_restarts_per_hour: usize,
@@ -105,6 +107,14 @@ impl Config {
             heartbeat_interval_secs: env_u64("HEARTBEAT_INTERVAL_SECS", 900),
             auto_remediate: env_bool("AUTO_REMEDIATE", true),
             allowed_remediate_namespaces,
+            no_auto_restart: env_or(
+                "NO_AUTO_RESTART",
+                "network/adguard,network/authelia,network/authelia-redis,network/scale2zero,network/llama-server,monitoring/homelab-sre",
+            )
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
             pod_restart_cooldown_secs: env_u64("POD_RESTART_COOLDOWN_SECS", 7200),
             alert_cooldown_secs: env_u64("ALERT_COOLDOWN_SECS", 3600),
             max_global_restarts_per_hour: env_u64("MAX_GLOBAL_RESTARTS_PER_HOUR", 3) as usize,

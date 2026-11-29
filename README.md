@@ -65,6 +65,7 @@ Lightweight autonomous SRE daemon in Rust designed for single-node homelab Kuber
 | `ARGOCD_TOKEN` | *(unset)* | API key of the `homelab-sre` local account (get + sync); enables `unstick_argocd_sync` |
 | `GITHUB_TOKEN` | *(unset)* | Fine-grained token (homelab repo: contents, pull requests, issues) |
 | `GITHUB_REPO` | `Doumavoi/homelab` | GitOps repository |
+| `NO_AUTO_RESTART` | `network/adguard,network/authelia,network/authelia-redis,network/scale2zero,network/llama-server,monitoring/homelab-sre` | Critical workloads (`ns/name`) never restarted automatically, only reported |
 | `CASCADE_THRESHOLD` | `4` | Distinct unhealthy workloads at once that block all restarts (probable shared cause) |
 | `STATE_DB_PATH` | `/data/state.redb` | Embedded `redb` database path |
 | `RUNBOOK_PATH` | *(unset)* | Optional path to local incidents runbook Markdown file |

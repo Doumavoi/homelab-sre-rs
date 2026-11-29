@@ -421,6 +421,15 @@ impl SreAgent {
                     } else if let Err(e) = &check {
                         Ok(format!("Refusé: {e}"))
                     } else if let Ok(workload) = &check
+                        && is_protected(&self.cfg.no_auto_restart, ns, workload)
+                    {
+                        // Critical singletons (DNS, SSO, the agent's own LLM...): a restart
+                        // cuts everyone off and, as on 2026-11-25, the cause is often upstream.
+                        Ok(format!(
+                            "Refusé: {ns}/{workload} est un service critique (NO_AUTO_RESTART) : jamais redémarré \
+                             automatiquement. Diagnostique la cause (amont, dépendance) et signale-la à un humain."
+                        ))
+                    } else if let Ok(workload) = &check
                         && !self.memory.try_claim_cooldown(
                             &format!("restart:{ns}/{workload}"),
                             self.cfg.pod_restart_cooldown_secs,
@@ -1146,6 +1155,12 @@ fn actions_summary(actions: &[String]) -> String {
     }
 }
 
+/// Workload ("Kind/name") listed in NO_AUTO_RESTART as "ns/name".
+fn is_protected(list: &std::collections::HashSet<String>, ns: &str, workload: &str) -> bool {
+    let name = workload.rsplit('/').next().unwrap_or(workload);
+    list.contains(&format!("{ns}/{name}"))
+}
+
 /// "Cause établie par le code : ..." sentences embedded by the detectors, one per line.
 fn code_causes_in(prompt: &str) -> Vec<String> {
     let mut out: Vec<String> = prompt
@@ -1367,6 +1382,19 @@ mod tests {
                 "maintainerr-796494865d-dpmk7".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn critical_singletons_are_protected() {
+        let list: std::collections::HashSet<String> = [
+            "network/adguard".to_string(),
+            "monitoring/homelab-sre".to_string(),
+        ]
+        .into();
+        assert!(is_protected(&list, "network", "StatefulSet/adguard"));
+        assert!(is_protected(&list, "monitoring", "Deployment/homelab-sre"));
+        assert!(!is_protected(&list, "media", "StatefulSet/adguard"));
+        assert!(!is_protected(&list, "media", "StatefulSet/jellyseerr"));
     }
 
     #[test]
