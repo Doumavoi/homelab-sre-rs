@@ -1,4 +1,5 @@
 mod agent;
+mod argocd;
 mod config;
 mod k8s;
 mod memory;

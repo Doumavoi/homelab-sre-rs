@@ -23,6 +23,9 @@ pub struct Config {
     pub verify_window_secs: u64,
     /// DNS server probed each heartbeat (AdGuard, DNS of the LAN and the tailnet).
     pub dns_probe_server: String,
+    /// ArgoCD API (local account homelab-sre, get + sync) to unstick frozen syncs.
+    pub argocd_url: String,
+    pub argocd_token: Option<String>,
     pub state_db_path: String,
     pub runbook_path: Option<String>,
 }
@@ -105,6 +108,11 @@ impl Config {
             cascade_threshold: env_u64("CASCADE_THRESHOLD", 4) as usize,
             verify_window_secs: env_u64("VERIFY_WINDOW_SECS", 180),
             dns_probe_server: env_or("DNS_PROBE_SERVER", "192.168.1.18:53"),
+            argocd_url: env_or(
+                "ARGOCD_URL",
+                "http://argocd-server.argocd.svc.cluster.local",
+            ),
+            argocd_token: env_opt("ARGOCD_TOKEN"),
             state_db_path: env_or("STATE_DB_PATH", "/data/state.redb"),
             runbook_path: env_opt("RUNBOOK_PATH"),
         }

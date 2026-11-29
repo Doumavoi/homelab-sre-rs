@@ -1,5 +1,6 @@
+use crate::argocd::ArgoClient;
 use crate::config::Config;
-use crate::k8s::{K8sClient, WorkloadHealth, unhealthy_workloads};
+use crate::k8s::{K8sClient, WorkloadHealth, argocd_stuck_sync, unhealthy_workloads};
 use crate::memory::{IncidentRecord, MemoryStore};
 use crate::metrics::SreMetrics;
 use crate::observability::ObsClient;
@@ -36,6 +37,8 @@ pub struct SreAgent {
     obs: ObsClient,
     memory: Arc<MemoryStore>,
     metrics: Arc<SreMetrics>,
+    /// Present only when ARGOCD_TOKEN is configured.
+    argo: Option<ArgoClient>,
 }
 
 fn now_secs() -> u64 {
@@ -57,7 +60,12 @@ impl SreAgent {
             .timeout(Duration::from_secs(120))
             .build()
             .context("failed to build LLM HTTP client")?;
+        let argo = match &cfg.argocd_token {
+            Some(t) => Some(ArgoClient::new(&cfg.argocd_url, t.clone())?),
+            None => None,
+        };
         Ok(Self {
+            argo,
             cfg,
             llm_http,
             k8s,
@@ -98,7 +106,8 @@ impl SreAgent {
              → Ne redémarre PAS si l'état fautif survivrait (fichier sur un `persistentVolumeClaim` ou `hostPath`) ou si la cause est \
              dans la définition : variable/secret manquant, mauvaise image ou tag, OOM répété (limite trop basse), sonde mal réglée, \
              dépendance externe en panne. Dans ces cas : rapport + correctif Git précis.\n\
-             `delete_failed_job` : uniquement pour un Job en échec dont la cause est passagère."
+             `delete_failed_job` : uniquement pour un Job en échec dont la cause est passagère.
+\n             `unstick_argocd_sync` : si une Application ArgoCD a une « synchro figée », débloque-la toi-même (le code vérifie qu'elle est réellement figée)."
         } else {
             "Mode lecture seule strict : n'exécute aucune action de remédiation."
         };
@@ -256,6 +265,24 @@ impl SreAgent {
             }));
         }
 
+        if self.cfg.auto_remediate && self.argo.is_some() {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "unstick_argocd_sync",
+                    "description": "Débloque une Application ArgoCD dont la synchro est figée (anomalie « synchro figée ») : annule l'opération épinglée puis relance la synchro sur la dernière révision. Le code refuse si la synchro n'est pas réellement figée. Cooldown 2h par app.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "app": { "type": "string", "description": "Nom de l'Application ArgoCD" },
+                            "reason": { "type": "string" }
+                        },
+                        "required": ["app", "reason"]
+                    }
+                }
+            }));
+        }
+
         Value::Array(tools)
     }
 
@@ -264,6 +291,7 @@ impl SreAgent {
         name: &str,
         args: &Value,
         restarted: &mut Vec<(String, String)>,
+        unstuck: &mut Vec<String>,
     ) -> String {
         self.metrics
             .tool_calls_total
@@ -380,6 +408,42 @@ impl SreAgent {
                     }
                 }
             }
+            "unstick_argocd_sync" => {
+                let app = args["app"].as_str().unwrap_or("");
+                match &self.argo {
+                    None => Ok("Refusé: aucun token ArgoCD configuré.".into()),
+                    Some(_) if !self.cfg.auto_remediate => {
+                        Ok("Refusé: AUTO_REMEDIATE est désactivé.".into())
+                    }
+                    Some(argo) => match self.k8s.get_argocd_app(app).await {
+                        Err(e) => Err(e),
+                        // Same detector as the heartbeat: only a really frozen sync is touched.
+                        Ok(a) if argocd_stuck_sync(&a, now_secs()).is_none() => Ok(format!(
+                            "Refusé: la synchro de '{app}' n'est pas figée (pas d'opération Running depuis plus de 20 min) : rien à débloquer."
+                        )),
+                        Ok(_)
+                            if !self.memory.try_claim_cooldown(
+                                &format!("argocd-unstick:{app}"),
+                                self.cfg.pod_restart_cooldown_secs,
+                            ) =>
+                        {
+                            Ok(format!(
+                                "Refusé: '{app}' a déjà été débloquée il y a moins de 2h et se refige : la cause n'est pas passagère (hook en échec ?). Escalade."
+                            ))
+                        }
+                        Ok(_) => match argo.unstick(app).await {
+                            Ok(msg) => {
+                                self.metrics
+                                    .remediations_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                unstuck.push(app.to_string());
+                                Ok(msg)
+                            }
+                            Err(e) => Err(e),
+                        },
+                    },
+                }
+            }
             "delete_failed_job" => {
                 if !self.cfg.auto_remediate {
                     Ok("Refusé: AUTO_REMEDIATE est désactivé.".into())
@@ -407,6 +471,63 @@ impl SreAgent {
         match res {
             Ok(out) => out,
             Err(err) => format!("Erreur outil {name}: {err}"),
+        }
+    }
+
+    /// After unsticking: a new operation started after our action must reach Succeeded with the
+    /// app Synced; Failed/Error, or still nothing after the window, escalates.
+    async fn verify_argocd(&self, app: &str, report: &mut AgentReport) {
+        const STEP: u64 = 10;
+        let acted = now_secs().saturating_sub(STEP);
+        let mut waited = 0;
+        let mut state = "état illisible".to_string();
+        let mut ok = false;
+        while waited < self.cfg.verify_window_secs {
+            tokio::time::sleep(Duration::from_secs(STEP)).await;
+            waited += STEP;
+            let Ok(a) = self.k8s.get_argocd_app(app).await else {
+                continue;
+            };
+            let op = &a["status"]["operationState"];
+            let started = op["startedAt"]
+                .as_str()
+                .and_then(crate::k8s::parse_k8s_time_pub)
+                .unwrap_or(0);
+            let phase = op["phase"].as_str().unwrap_or("?");
+            let sync = a["status"]["sync"]["status"].as_str().unwrap_or("?");
+            state = format!("opération {phase}, sync {sync}");
+            if started < acted {
+                continue; // still the old (terminated) operation
+            }
+            if phase == "Succeeded" && sync == "Synced" {
+                ok = true;
+                break;
+            }
+            if matches!(phase, "Failed" | "Error") {
+                break;
+            }
+        }
+        if ok {
+            self.metrics
+                .remediations_verified_total
+                .fetch_add(1, Ordering::Relaxed);
+            report.action_taken += &format!(
+                " | Vérifié ({waited}s après) : '{app}' synchronisée sur la dernière révision."
+            );
+        } else {
+            self.metrics
+                .remediations_failed_total
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(app, %state, "argocd unstick did not resync the app");
+            report.severity = "critical".to_string();
+            report.title = format!("ÉCHEC du déblocage ArgoCD : {}", report.title);
+            report.action_taken += &format!(
+                " | ÉCHEC de vérification ({waited}s après) : '{app}' ne s'est pas resynchronisée ({state})."
+            );
+            report.next_step = format!(
+                "Intervention humaine requise : la nouvelle synchro de '{app}' échoue aussi. Regarder le hook/la ressource \
+                 en échec dans l'UI ArgoCD et corriger via Git ; ne pas relancer de déblocage."
+            );
         }
     }
 
@@ -494,9 +615,11 @@ impl SreAgent {
         let tools = self.tool_definitions();
         let mut seen_calls: HashSet<String> = HashSet::new();
         let mut restarted: Vec<(String, String)> = Vec::new();
+        let mut unstuck: Vec<String> = Vec::new();
         let mut actions: Vec<String> = Vec::new();
-        // Everything the model was shown: detector facts (prompt) + tool outputs.
-        let mut corpus = prompt.to_string();
+        // Evidence corpus = what observation tools returned. Not the prompt (the anomaly text
+        // embeds runbook explanations) nor the runbook tool: copying those is not evidence.
+        let mut corpus = String::new();
         let mut total_tool_calls = 0usize;
         let mut final_content = String::new();
 
@@ -567,11 +690,17 @@ impl SreAgent {
                     "Cet appel d'outil identique a déjà été exécuté. Ne le répète pas : agis (ex. restart_pod si bloqué) ou renvoie directement le rapport JSON final.".to_string()
                 } else {
                     let parsed_args: Value = serde_json::from_str(raw_args).unwrap_or(json!({}));
-                    let out = self.execute_tool(fname, &parsed_args, &mut restarted).await;
-                    if matches!(fname, "restart_pod" | "delete_failed_job") {
+                    let out = self
+                        .execute_tool(fname, &parsed_args, &mut restarted, &mut unstuck)
+                        .await;
+                    if matches!(
+                        fname,
+                        "restart_pod" | "delete_failed_job" | "unstick_argocd_sync"
+                    ) {
                         let target = parsed_args["pod"]
                             .as_str()
                             .or_else(|| parsed_args["job"].as_str())
+                            .or_else(|| parsed_args["app"].as_str())
                             .unwrap_or("?");
                         let ns = parsed_args["namespace"].as_str().unwrap_or("?");
                         actions.push(format!(
@@ -581,8 +710,10 @@ impl SreAgent {
                     }
                     out
                 };
-                corpus.push('\n');
-                corpus.push_str(&tool_result);
+                if fname != "read_incidents_runbook" {
+                    corpus.push('\n');
+                    corpus.push_str(&tool_result);
+                }
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": id,
@@ -598,6 +729,9 @@ impl SreAgent {
         ground_report(&mut report, &corpus);
         for (ns, workload) in &restarted {
             self.verify_restart(ns, workload, &mut report).await;
+        }
+        for app in &unstuck {
+            self.verify_argocd(app, &mut report).await;
         }
         self.memory.record_incident(&IncidentRecord {
             timestamp: now_secs(),

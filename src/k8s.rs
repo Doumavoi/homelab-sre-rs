@@ -35,6 +35,10 @@ const NOT_READY_GRACE_SECS: u64 = 300;
 const PENDING_GRACE_SECS: u64 = 600;
 
 /// Parse a Kubernetes RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`, optional fraction) to epoch secs.
+pub(crate) fn parse_k8s_time_pub(s: &str) -> Option<u64> {
+    parse_k8s_time(s)
+}
+
 fn parse_k8s_time(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[10] != b'T' || !s.ends_with('Z') {
@@ -144,7 +148,7 @@ fn revisions(v: &Value) -> Vec<String> {
 }
 
 /// Runbook incident 2026-11-14: operation Running for long, pinned on an old revision.
-fn argocd_stuck_sync(app: &Value, now: u64) -> Option<String> {
+pub(crate) fn argocd_stuck_sync(app: &Value, now: u64) -> Option<String> {
     let op = &app["status"]["operationState"];
     if op["phase"].as_str() != Some("Running") {
         return None;
@@ -318,7 +322,7 @@ fn restart_rationale(p: &Value, kind: &str, state_path: Option<&str>) -> Result<
     }
 }
 
-fn is_valid_k8s_name(s: &str) -> bool {
+pub(crate) fn is_valid_k8s_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
         && s.bytes()
@@ -535,6 +539,16 @@ impl K8sClient {
         }
 
         anomalies
+    }
+
+    pub async fn get_argocd_app(&self, name: &str) -> anyhow::Result<Value> {
+        if !is_valid_k8s_name(name) {
+            bail!("invalid application name");
+        }
+        self.get_json(&format!(
+            "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/{name}"
+        ))
+        .await
     }
 
     pub async fn get_pod_status(&self, namespace: &str, pod: &str) -> anyhow::Result<Value> {
