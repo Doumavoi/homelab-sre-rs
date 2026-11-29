@@ -56,6 +56,7 @@ Lightweight autonomous SRE daemon in Rust designed for single-node homelab Kuber
 | `POD_RESTART_COOLDOWN_SECS` | `7200` | Minimum seconds between restarts of the same pod |
 | `ALERT_COOLDOWN_SECS` | `3600` | Minimum seconds between LLM investigations for the same anomaly fingerprint |
 | `MAX_GLOBAL_RESTARTS_PER_HOUR` | `3` | Maximum pod restarts per rolling hour across the cluster |
+| `CASCADE_THRESHOLD` | `4` | Distinct unhealthy workloads at once that block all restarts (probable shared cause) |
 | `STATE_DB_PATH` | `/data/state.redb` | Embedded `redb` database path |
 | `RUNBOOK_PATH` | *(unset)* | Optional path to local incidents runbook Markdown file |
 | `RUST_LOG` | `info` | `tracing_subscriber` filter |

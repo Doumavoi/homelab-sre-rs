@@ -17,6 +17,8 @@ pub struct Config {
     pub pod_restart_cooldown_secs: u64,
     pub alert_cooldown_secs: u64,
     pub max_global_restarts_per_hour: usize,
+    /// This many distinct unhealthy workloads at once = probable common cause: restarts blocked.
+    pub cascade_threshold: usize,
     pub state_db_path: String,
     pub runbook_path: Option<String>,
 }
@@ -96,6 +98,7 @@ impl Config {
             pod_restart_cooldown_secs: env_u64("POD_RESTART_COOLDOWN_SECS", 7200),
             alert_cooldown_secs: env_u64("ALERT_COOLDOWN_SECS", 3600),
             max_global_restarts_per_hour: env_u64("MAX_GLOBAL_RESTARTS_PER_HOUR", 3) as usize,
+            cascade_threshold: env_u64("CASCADE_THRESHOLD", 4) as usize,
             state_db_path: env_or("STATE_DB_PATH", "/data/state.redb"),
             runbook_path: env_opt("RUNBOOK_PATH"),
         }

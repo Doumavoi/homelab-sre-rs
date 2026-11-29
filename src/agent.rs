@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::k8s::K8sClient;
+use crate::k8s::{K8sClient, unhealthy_workloads};
 use crate::memory::{IncidentRecord, MemoryStore};
 use crate::metrics::SreMetrics;
 use crate::observability::ObsClient;
@@ -309,16 +309,27 @@ impl SreAgent {
                 } else {
                     let ns = args["namespace"].as_str().unwrap_or("");
                     let pod = args["pod"].as_str().unwrap_or("");
+                    // Cascade: many apps down at once = shared cause, restarting them would
+                    // only add load (mass restarts are what slows kine/SQLite on this node).
+                    let down = unhealthy_workloads(&self.k8s.scan_anomalies().await);
                     // The model proposes, the code decides whether deleting the pod can fix it.
-                    let rationale = self
-                        .k8s
-                        .check_restart_rationale(
-                            ns,
-                            pod,
-                            args["kind"].as_str().unwrap_or(""),
-                            args["state_path"].as_str(),
-                        )
-                        .await;
+                    let rationale = if down >= self.cfg.cascade_threshold {
+                        Err(anyhow::anyhow!(
+                            "panne en cascade : {down} applications en panne en même temps (seuil {}). \
+                             Cause commune probable (DNS AdGuard, apiserver/kine, disque, nœud) : \
+                             aucun redémarrage, cherche la dépendance partagée et escalade.",
+                            self.cfg.cascade_threshold
+                        ))
+                    } else {
+                        self.k8s
+                            .check_restart_rationale(
+                                ns,
+                                pod,
+                                args["kind"].as_str().unwrap_or(""),
+                                args["state_path"].as_str(),
+                            )
+                            .await
+                    };
                     // Check first so a refused restart (healthy pod, wrong ns) burns no quota.
                     // Cooldown keyed per workload: a Deployment's next pod has a new name.
                     let check = self

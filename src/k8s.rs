@@ -113,6 +113,17 @@ fn workload_key(p: &Value) -> String {
     format!("{kind}/{oname}")
 }
 
+/// Distinct workloads with an unhealthy pod (fingerprints `pod:{ns}/{workload}:{reason}`).
+/// Many at once points to a shared cause (DNS, apiserver/kine, disk, node), not N local faults.
+pub fn unhealthy_workloads(anomalies: &[Anomaly]) -> usize {
+    anomalies
+        .iter()
+        .filter(|a| a.fingerprint.starts_with("pod:"))
+        .filter_map(|a| a.fingerprint.rsplit_once(':').map(|(w, _)| w))
+        .collect::<HashSet<_>>()
+        .len()
+}
+
 /// Code-enforced "does deleting this pod actually fix it?" rule: the LLM picks a typed motive,
 /// this checks it against the pod's real state. Err = refusal text shown to the LLM.
 fn restart_rationale(p: &Value, kind: &str, state_path: Option<&str>) -> Result<(), String> {
@@ -731,6 +742,22 @@ mod tests {
             .contains("Pending")
         );
         assert!(restart_rationale(&crash, "autre", None).is_err());
+    }
+
+    #[test]
+    fn counts_distinct_unhealthy_workloads_for_cascade() {
+        let a = |f: &str| Anomaly {
+            fingerprint: f.to_string(),
+            summary: String::new(),
+        };
+        let list = [
+            a("pod:media/Deployment/sonarr:CrashLoopBackOff"),
+            a("pod:media/Deployment/sonarr:OOMKilled"),
+            a("pod:network/StatefulSet/adguard:NotReady"),
+            a("job:lab/x:failed"),
+            a("alert:KubePodNotReady:media:sonarr-0"),
+        ];
+        assert_eq!(unhealthy_workloads(&list), 2);
     }
 
     #[test]

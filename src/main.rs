@@ -8,7 +8,7 @@ mod redact;
 
 use crate::agent::SreAgent;
 use crate::config::Config;
-use crate::k8s::K8sClient;
+use crate::k8s::{K8sClient, unhealthy_workloads};
 use crate::memory::MemoryStore;
 use crate::metrics::SreMetrics;
 use crate::observability::{ObsClient, alert_to_anomaly};
@@ -81,6 +81,8 @@ async fn run_heartbeat_once(state: &Arc<AppState>) {
         .anomalies_detected_total
         .fetch_add(anomalies.len() as u64, Ordering::Relaxed);
 
+    let down = unhealthy_workloads(&anomalies); // counted before cooldown filtering
+
     // Filter out anomalies still under alert cooldown to avoid spamming LLM / Discord
     let fresh: Vec<_> = anomalies
         .into_iter()
@@ -105,8 +107,17 @@ async fn run_heartbeat_once(state: &Arc<AppState>) {
         .map(|a| format!("- {}", a.summary))
         .collect::<Vec<_>>()
         .join("\n");
+    let cascade = if down >= state.cfg.cascade_threshold {
+        format!(
+            "⚠ PANNE EN CASCADE PROBABLE : {down} applications en panne en même temps. Cherche d'abord \
+             une cause commune (DNS AdGuard, apiserver/kine lent, disque plein, nœud) avec Prometheus et \
+             les events ; les redémarrages sont bloqués.\n\n"
+        )
+    } else {
+        String::new()
+    };
     let prompt = format!(
-        "Anomalies détectées lors du heartbeat proactif sur `media-01` :\n{list}\n\n\
+        "{cascade}Anomalies détectées lors du heartbeat proactif sur `media-01` :\n{list}\n\n\
          Investigue ces anomalies avec tes outils (logs, events, Prometheus, runbook), \
          applique une remédiation sûre si pertinent et produis le rapport JSON final."
     );
