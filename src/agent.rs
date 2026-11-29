@@ -1067,6 +1067,17 @@ impl SreAgent {
         // Real reports: a repair done and verified by the code still went out "critical", with a
         // next step advising the patch already applied. When every action is verified, the code
         // writes the conclusion (green "resolved") and its verification becomes the evidence.
+        // Real test (cordon): the model wrote "node not Ready" twice, even with the scheduler
+        // message in front of it. Causes the code established lead the title and the summary.
+        let causes = code_causes_in(prompt);
+        if let Some(first) = causes.first() {
+            report.title = first.chars().take(150).collect();
+            report.summary = format!(
+                "{} — Analyse du modèle, à prendre avec recul : {}",
+                causes.join(" "),
+                report.summary
+            );
+        }
         // Real test (maintainerr frozen): the code restarted the pod while the model's summary
         // said "normal startup", built on stale startup events. When the code decided, say so
         // first and present the model's text as its (possibly wrong) analysis.
@@ -1133,6 +1144,17 @@ fn actions_summary(actions: &[String]) -> String {
     } else {
         actions.join(" ; ")
     }
+}
+
+/// "Cause établie par le code : ..." sentences embedded by the detectors, one per line.
+fn code_causes_in(prompt: &str) -> Vec<String> {
+    let mut out: Vec<String> = prompt
+        .lines()
+        .filter_map(|l| l.split_once("Cause établie par le code : "))
+        .map(|(_, c)| format!("Cause établie par le code : {}", c.trim()))
+        .collect();
+    out.dedup();
+    out
 }
 
 /// Pods reported NotReady (frozen) in a code-generated anomaly text
@@ -1345,6 +1367,14 @@ mod tests {
                 "maintainerr-796494865d-dpmk7".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn code_established_causes_are_extracted() {
+        let p = "- Pod media/lidarr-0 in abnormal state: Pending(Unschedulable) (phase=Pending). Scheduler : « x ». Cause établie par le code : nœud(s) media-01 cordonné(s) (SchedulingDisabled), pas en panne.
+- Pod lab/y in abnormal state: CrashLoopBackOff (phase=Running)";
+        assert_eq!(code_causes_in(p), vec!["Cause établie par le code : nœud(s) media-01 cordonné(s) (SchedulingDisabled), pas en panne.".to_string()]);
+        assert!(code_causes_in("rien").is_empty());
     }
 
     #[test]

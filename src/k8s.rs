@@ -463,6 +463,14 @@ impl K8sClient {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let nodes = self.get_json("/api/v1/nodes").await.ok();
+        // Cordoned nodes, to state the cause of "unschedulable" Pending pods as a code fact.
+        let cordoned: Vec<String> = nodes
+            .iter()
+            .flat_map(|n| n["items"].as_array().into_iter().flatten())
+            .filter(|n| n["spec"]["unschedulable"].as_bool() == Some(true))
+            .filter_map(|n| n["metadata"]["name"].as_str().map(String::from))
+            .collect();
 
         // 1. Pods across all namespaces
         if let Ok(pods) = self.get_json("/api/v1/pods").await
@@ -518,12 +526,22 @@ impl K8sClient {
                         // Per workload, not per pod name: a recreated pod with the same issue
                         // stays in cooldown instead of triggering a new investigation.
                         fingerprint: format!("pod:{ns}/{}:{r}", workload_key(p)),
-                        summary: format!(
-                            "Pod {ns}/{name} in abnormal state: {r} (phase={phase}){}",
-                            scheduler_message(p)
-                                .map(|m| format!(". Scheduler : « {m} »"))
-                                .unwrap_or_default()
-                        ),
+                        summary: {
+                            let sched = scheduler_message(p);
+                            // Real test: the model turned "untolerated taint
+                            // node.kubernetes.io/unschedulable" into "node not Ready".
+                            let cause = match &sched {
+                                Some(m) if m.contains("unschedulable") && !cordoned.is_empty() => format!(
+                                    " Cause établie par le code : nœud(s) {} cordonné(s) (SchedulingDisabled), pas en panne ; `kubectl uncordon` si la maintenance est finie.",
+                                    cordoned.join(", ")
+                                ),
+                                _ => String::new(),
+                            };
+                            format!(
+                                "Pod {ns}/{name} in abnormal state: {r} (phase={phase}){}{cause}",
+                                sched.map(|m| format!(". Scheduler : « {m} »")).unwrap_or_default()
+                            )
+                        },
                     });
                 }
             }
@@ -548,7 +566,7 @@ impl K8sClient {
         }
 
         // 2b. Nodes cordoned for long (forgotten after maintenance: new pods stay Pending).
-        if let Ok(nodes) = self.get_json("/api/v1/nodes").await {
+        if let Some(nodes) = &nodes {
             let grace = if no_grace { 0 } else { NODE_CORDON_GRACE_SECS };
             for n in nodes["items"].as_array().into_iter().flatten() {
                 if let Some(s) = node_cordoned(n, now, grace) {
