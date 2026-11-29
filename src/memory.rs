@@ -49,6 +49,20 @@ impl MemoryStore {
         Ok(Self { db: Mutex::new(db) })
     }
 
+    /// Undo a claim (investigation failed): the next heartbeat retries instead of a silent hour.
+    pub fn release_cooldown(&self, key: &str) {
+        let Ok(db) = self.db.lock() else {
+            return;
+        };
+        let Ok(write_txn) = db.begin_write() else {
+            return;
+        };
+        if let Ok(mut table) = write_txn.open_table(COOLDOWNS) {
+            let _ = table.remove(key);
+        }
+        let _ = write_txn.commit();
+    }
+
     /// Returns true if `key` is NOT in cooldown, and atomically records the current timestamp.
     pub fn try_claim_cooldown(&self, key: &str, cooldown_secs: u64) -> bool {
         let now = now_secs();
@@ -194,6 +208,8 @@ mod tests {
         let store = MemoryStore::open(tmp.to_str().unwrap()).unwrap();
         assert!(store.try_claim_cooldown("restart:media/foo", 3600));
         assert!(!store.try_claim_cooldown("restart:media/foo", 3600));
+        store.release_cooldown("restart:media/foo");
+        assert!(store.try_claim_cooldown("restart:media/foo", 3600));
         assert!(store.check_and_record_global_restart("media/a", 2));
         assert!(store.check_and_record_global_restart("media/b", 2));
         assert!(!store.check_and_record_global_restart("media/c", 2));

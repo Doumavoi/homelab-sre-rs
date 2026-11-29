@@ -130,7 +130,12 @@ async fn run_heartbeat_once(state: &Arc<AppState>) {
         Ok(rep) => {
             info!(severity = %rep.severity, title = %rep.title, tools = rep.tool_calls, "investigation completed")
         }
-        Err(err) => error!(error = %err, "autonomous investigation failed"),
+        Err(err) => {
+            error!(error = %err, "autonomous investigation failed, cooldowns released for retry");
+            for a in &fresh {
+                state.memory.release_cooldown(&a.fingerprint);
+            }
+        }
     }
 }
 
@@ -215,7 +220,7 @@ async fn handle_http(
             let payload: Value = serde_json::from_slice(&collected.to_bytes()).unwrap_or(json!({}));
             // Same fingerprint as the heartbeat: an alert is investigated once per cooldown,
             // whichever path sees it first (and Alertmanager group re-sends are absorbed).
-            let alerts: Vec<String> = payload["alerts"]
+            let alerts: Vec<_> = payload["alerts"]
                 .as_array()
                 .map(|arr| {
                     arr.iter()
@@ -226,24 +231,29 @@ async fn handle_http(
                                 .memory
                                 .try_claim_cooldown(&an.fingerprint, state.cfg.alert_cooldown_secs)
                         })
-                        .map(|an| format!("- {}", an.summary))
                         .collect()
                 })
                 .unwrap_or_default();
 
             if !alerts.is_empty() {
                 let st = Arc::clone(&state);
+                let list: Vec<String> = alerts.iter().map(|a| format!("- {}", a.summary)).collect();
                 let prompt = format!(
                     "Alerte(s) Alertmanager reçue(s) en temps réel :\n{}\n\n\
                      Diagnostique avec tes outils, applique une remédiation sûre si approprié et produis le rapport JSON.",
-                    alerts.join("\n")
+                    list.join("\n")
                 );
+                let fingerprints: Vec<String> =
+                    alerts.iter().map(|a| a.fingerprint.clone()).collect();
                 tokio::spawn(async move {
                     let Ok(_permit) = st.gate.clone().acquire_owned().await else {
                         return;
                     };
                     if let Err(err) = st.agent.investigate("alertmanager", &prompt, true).await {
-                        warn!(error = %err, "alertmanager webhook investigation failed");
+                        warn!(error = %err, "alertmanager webhook investigation failed, cooldowns released");
+                        for f in &fingerprints {
+                            st.memory.release_cooldown(f);
+                        }
                     }
                 });
             }
