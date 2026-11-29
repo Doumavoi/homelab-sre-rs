@@ -491,6 +491,7 @@ impl SreAgent {
         let tools = self.tool_definitions();
         let mut seen_calls: HashSet<String> = HashSet::new();
         let mut restarted: Vec<(String, String)> = Vec::new();
+        let mut actions: Vec<String> = Vec::new();
         let mut total_tool_calls = 0usize;
         let mut final_content = String::new();
 
@@ -561,7 +562,19 @@ impl SreAgent {
                     "Cet appel d'outil identique a déjà été exécuté. Ne le répète pas : agis (ex. restart_pod si bloqué) ou renvoie directement le rapport JSON final.".to_string()
                 } else {
                     let parsed_args: Value = serde_json::from_str(raw_args).unwrap_or(json!({}));
-                    self.execute_tool(fname, &parsed_args, &mut restarted).await
+                    let out = self.execute_tool(fname, &parsed_args, &mut restarted).await;
+                    if matches!(fname, "restart_pod" | "delete_failed_job") {
+                        let target = parsed_args["pod"]
+                            .as_str()
+                            .or_else(|| parsed_args["job"].as_str())
+                            .unwrap_or("?");
+                        let ns = parsed_args["namespace"].as_str().unwrap_or("?");
+                        actions.push(format!(
+                            "{fname} {ns}/{target} → {}",
+                            out.chars().take(160).collect::<String>()
+                        ));
+                    }
+                    out
                 };
                 messages.push(json!({
                     "role": "tool",
@@ -572,6 +585,9 @@ impl SreAgent {
         }
 
         let mut report = parse_agent_report(&final_content, trigger, total_tool_calls);
+        // Chaos suite: the model wrote "restart triggered for all pods" while the code had
+        // refused every one. What was done is a fact the code knows, not something to generate.
+        report.action_taken = actions_summary(&actions);
         for (ns, workload) in &restarted {
             self.verify_restart(ns, workload, &mut report).await;
         }
@@ -607,6 +623,15 @@ impl SreAgent {
         }
 
         Ok(report)
+    }
+}
+
+/// "Action effectuée" built from the remediation calls actually executed (or refused).
+fn actions_summary(actions: &[String]) -> String {
+    if actions.is_empty() {
+        "Aucune (diagnostic seulement)".to_string()
+    } else {
+        actions.join(" ; ")
     }
 }
 
@@ -658,6 +683,13 @@ fn parse_agent_report(raw: &str, trigger: &str, tool_calls: usize) -> AgentRepor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_taken_comes_from_executed_calls_not_the_model() {
+        assert_eq!(actions_summary(&[]), "Aucune (diagnostic seulement)");
+        let refused = vec!["restart_pod lab/a → Refusé: panne en cascade".to_string()];
+        assert!(actions_summary(&refused).contains("Refusé"));
+    }
 
     #[test]
     fn parses_json_report_even_inside_markdown_fences() {
