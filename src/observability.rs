@@ -305,6 +305,7 @@ impl ObsClient {
         description: &str,
         action_taken: &str,
         next_step: &str,
+        evidence: &[String],
     ) -> anyhow::Result<bool> {
         let is_crit = matches!(severity.to_ascii_lowercase().as_str(), "critical" | "error");
         let target_url = if is_crit {
@@ -340,6 +341,16 @@ impl ObsClient {
                     {
                         "name": "Suite / GitOps",
                         "value": redact_secrets(if next_step.is_empty() { "RAS" } else { next_step }).chars().take(1000).collect::<String>(),
+                        "inline": false
+                    },
+                    {
+                        "name": "Preuves (vérifiées dans les sorties d'outils)",
+                        "value": if evidence.is_empty() {
+                            "Aucune citation vérifiable".to_string()
+                        } else {
+                            redact_secrets(&evidence.iter().map(|e| format!("> {}", e.chars().take(300).collect::<String>())).collect::<Vec<_>>().join("\n"))
+                                .chars().take(1000).collect::<String>()
+                        },
                         "inline": false
                     }
                 ]

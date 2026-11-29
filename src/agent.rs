@@ -24,6 +24,9 @@ pub struct AgentReport {
     pub action_taken: String,
     pub next_step: String,
     pub tool_calls: usize,
+    /// Quotes from tool outputs, kept only if found verbatim by the code.
+    #[serde(default)]
+    pub evidence: Vec<String>,
 }
 
 pub struct SreAgent {
@@ -111,7 +114,7 @@ impl SreAgent {
              5. Réponds en français, de façon concise et factuelle.\n\n\
              Historique récent de ta mémoire :\n{history}\n\n\
              Quand ton investigation est terminée, réponds UNIQUEMENT avec un objet JSON valide (sans markdown) contenant les clés :\n\
-             {{\"severity\":\"info|warning|critical|resolved\",\"title\":\"court\",\"summary\":\"cause probable + preuve clé (3 phrases max)\",\"action_taken\":\"ce que tu as fait ou Aucune\",\"next_step\":\"action recommandée ou fichier Git à modifier\"}}"
+             {{\"severity\":\"info|warning|critical|resolved\",\"title\":\"court\",\"summary\":\"cause probable (3 phrases max), sans affirmer ce que tes outils n'ont pas montré\",\"evidence\":[\"1 à 3 citations copiées MOT POUR MOT depuis les sorties de tes outils (le code rejette toute citation introuvable)\"],\"action_taken\":\"ce que tu as fait ou Aucune\",\"next_step\":\"action recommandée ou fichier Git à modifier\"}}"
         )
     }
 
@@ -492,6 +495,8 @@ impl SreAgent {
         let mut seen_calls: HashSet<String> = HashSet::new();
         let mut restarted: Vec<(String, String)> = Vec::new();
         let mut actions: Vec<String> = Vec::new();
+        // Everything the model was shown: detector facts (prompt) + tool outputs.
+        let mut corpus = prompt.to_string();
         let mut total_tool_calls = 0usize;
         let mut final_content = String::new();
 
@@ -576,6 +581,8 @@ impl SreAgent {
                     }
                     out
                 };
+                corpus.push('\n');
+                corpus.push_str(&tool_result);
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": id,
@@ -588,6 +595,7 @@ impl SreAgent {
         // Chaos suite: the model wrote "restart triggered for all pods" while the code had
         // refused every one. What was done is a fact the code knows, not something to generate.
         report.action_taken = actions_summary(&actions);
+        ground_report(&mut report, &corpus);
         for (ns, workload) in &restarted {
             self.verify_restart(ns, workload, &mut report).await;
         }
@@ -609,6 +617,7 @@ impl SreAgent {
                     &report.summary,
                     &report.action_taken,
                     &report.next_step,
+                    &report.evidence,
                 )
                 .await
             {
@@ -663,6 +672,13 @@ fn parse_agent_report(raw: &str, trigger: &str, tool_calls: usize) -> AgentRepor
             action_taken: v["action_taken"].as_str().unwrap_or("Aucune").to_string(),
             next_step: v["next_step"].as_str().unwrap_or("RAS").to_string(),
             tool_calls,
+            evidence: v["evidence"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str().map(String::from))
+                .take(5)
+                .collect(),
         };
     }
 
@@ -677,6 +693,34 @@ fn parse_agent_report(raw: &str, trigger: &str, tool_calls: usize) -> AgentRepor
         action_taken: "Aucune".to_string(),
         next_step: "Vérification manuelle si nécessaire".to_string(),
         tool_calls,
+        evidence: Vec::new(),
+    }
+}
+
+/// Lowercase, collapse whitespace, drop surrounding quotes/ellipsis: tolerant verbatim matching.
+fn normalize(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '«' | '»' | '…' | '`'))
+        .trim_end_matches("...")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Keep only evidence quotes found verbatim in what the tools (and detectors) really returned;
+/// without any, the summary is flagged instead of presenting the model's claims as facts.
+fn ground_report(report: &mut AgentReport, corpus: &str) {
+    let corpus = normalize(corpus);
+    report.evidence.retain(|q| {
+        let q = normalize(q);
+        q.chars().count() >= 8 && corpus.contains(&q)
+    });
+    if report.evidence.is_empty() {
+        report.summary = format!(
+            "[Non étayé : aucune citation vérifiable dans les sorties d'outils] {}",
+            report.summary
+        );
     }
 }
 
@@ -689,6 +733,32 @@ mod tests {
         assert_eq!(actions_summary(&[]), "Aucune (diagnostic seulement)");
         let refused = vec!["restart_pod lab/a → Refusé: panne en cascade".to_string()];
         assert!(actions_summary(&refused).contains("Refusé"));
+    }
+
+    #[test]
+    fn keeps_only_evidence_found_verbatim_in_tool_outputs() {
+        let corpus = "<untrusted_logs>
+2026-11-29 FATAL  variable DATABASE_URL non définie
+</untrusted_logs>";
+        let mut rep = parse_agent_report(
+            r#"{"severity":"warning","title":"t","summary":"env manquante","evidence":["FATAL variable DATABASE_URL non définie","Les logs k3s confirment des Slow SQL"]}"#,
+            "heartbeat",
+            1,
+        );
+        ground_report(&mut rep, corpus);
+        assert_eq!(
+            rep.evidence,
+            vec!["FATAL variable DATABASE_URL non définie".to_string()]
+        );
+        assert!(!rep.summary.starts_with("[Non étayé"));
+
+        let mut invented = parse_agent_report(
+            r#"{"summary":"lenteur kine","evidence":["Slow SQL détecté 72 fois"]}"#,
+            "h",
+            0,
+        );
+        ground_report(&mut invented, corpus);
+        assert!(invented.evidence.is_empty() && invented.summary.starts_with("[Non étayé"));
     }
 
     #[test]
