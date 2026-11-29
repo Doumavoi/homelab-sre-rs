@@ -4,12 +4,12 @@ Lightweight autonomous SRE daemon in Rust designed for single-node homelab Kuber
 
 ## Features
 
-- **Proactive heartbeat** (default every 15 min): scans unhealthy pods, failed jobs, degraded/out-of-sync ArgoCD applications, firing Alertmanager alerts, and node disk/SMART Prometheus metrics. **Zero LLM/GPU calls when the cluster is healthy.**
-- **Reactive Alertmanager webhook** (`POST /webhook/alertmanager`): investigates firing alerts immediately using typed tools, records the incident in embedded `redb`, and posts a structured report to Discord.
+- **Proactive heartbeat** (default every 15 min): scans unhealthy pods, failed jobs, `Degraded`/`Missing` ArgoCD applications, firing Alertmanager alerts, and node disk/SMART Prometheus metrics. **Zero LLM/GPU calls when the cluster is healthy.**
+- **Reactive Alertmanager webhook** (`POST /webhook/alertmanager`): investigates firing alerts immediately (sharing the heartbeat cooldown, so each alert is investigated once per `ALERT_COOLDOWN_SECS`) using typed tools, records the incident in embedded `redb`, and posts a structured report to Discord.
 - **On-demand diagnostics** (`POST /ask`): run an ad-hoc investigation with optional Discord notification.
 - **Strict safety guardrails**:
   - Designed for read-only cluster RBAC with **no access to Kubernetes Secrets**.
-  - Bounded remediations (`restart_pod`, `delete_failed_job`) limited to an explicit namespace allowlist, refusing healthy pods, enforcing a persistent per-pod cooldown (default 2 h) and global hourly cap (default 3/h) stored in `redb`.
+  - Bounded remediations (`restart_pod`, `delete_failed_job`) limited to an explicit namespace allowlist, refusing healthy pods (checked before any quota is spent), enforcing a persistent per-pod cooldown (default 2 h) and global hourly cap (default 3/h) stored in `redb`.
   - Secret/token redaction + `<untrusted_logs>` wrapping before feeding logs to the LLM.
   - Duplicate tool-call loop protection and guaranteed final JSON synthesis turn.
   - Single-flight GPU semaphore so concurrent triggers never flood a single local GPU.
@@ -29,7 +29,7 @@ Lightweight autonomous SRE daemon in Rust designed for single-node homelab Kuber
 
 1. `list_cluster_summary`
 2. `get_pod_status`
-3. `get_pod_logs` (current or `previous: true`)
+3. `get_pod_logs` (current or `previous: true`, optional `container` for multi-container pods)
 4. `get_namespace_events`
 5. `query_prometheus`
 6. `query_loki`

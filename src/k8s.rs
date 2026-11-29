@@ -239,15 +239,22 @@ impl K8sClient {
         pod: &str,
         tail_lines: u64,
         previous: bool,
+        container: Option<&str>,
     ) -> anyhow::Result<String> {
         if !is_valid_k8s_name(namespace) || !is_valid_k8s_name(pod) {
             bail!("invalid namespace or pod name");
         }
         let lines = tail_lines.clamp(10, 80);
         let prev = if previous { "&previous=true" } else { "" };
+        // Multi-container pods need it; without it the API's 400 lists the container names.
+        let ctr = match container.filter(|c| !c.is_empty()) {
+            Some(c) if is_valid_k8s_name(c) => format!("&container={c}"),
+            Some(_) => bail!("invalid container name"),
+            None => String::new(),
+        };
         let raw = self
             .get_text(&format!(
-                "/api/v1/namespaces/{namespace}/pods/{pod}/log?tailLines={lines}{prev}"
+                "/api/v1/namespaces/{namespace}/pods/{pod}/log?tailLines={lines}{prev}{ctr}"
             ))
             .await?;
         let clean = truncate_tail(&redact_secrets(&raw), 4000);
@@ -333,6 +340,21 @@ impl K8sClient {
         pod: &str,
         allowed_namespaces: &HashSet<String>,
     ) -> anyhow::Result<String> {
+        self.ensure_restartable(namespace, pod, allowed_namespaces)
+            .await?;
+        let res = self
+            .delete(&format!("/api/v1/namespaces/{namespace}/pods/{pod}"))
+            .await?;
+        Ok(format!("deleted unhealthy pod {namespace}/{pod} ({res})"))
+    }
+
+    /// Allowlist + "never restart a healthy pod" check, without side effects.
+    pub async fn ensure_restartable(
+        &self,
+        namespace: &str,
+        pod: &str,
+        allowed_namespaces: &HashSet<String>,
+    ) -> anyhow::Result<()> {
         if !is_valid_k8s_name(namespace) || !is_valid_k8s_name(pod) {
             bail!("invalid namespace or pod name");
         }
@@ -348,10 +370,7 @@ impl K8sClient {
         if all_ready && status["phase"].as_str() == Some("Running") {
             bail!("refusing to restart healthy Running pod {namespace}/{pod}");
         }
-        let res = self
-            .delete(&format!("/api/v1/namespaces/{namespace}/pods/{pod}"))
-            .await?;
-        Ok(format!("deleted unhealthy pod {namespace}/{pod} ({res})"))
+        Ok(())
     }
 
     /// Safe cleanup of a Failed job inside an allowlisted namespace.

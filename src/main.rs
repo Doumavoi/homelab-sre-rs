@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::k8s::K8sClient;
 use crate::memory::MemoryStore;
 use crate::metrics::SreMetrics;
-use crate::observability::ObsClient;
+use crate::observability::{ObsClient, alert_to_anomaly};
 use anyhow::Context;
 use bytes::Bytes;
 use http::header::{self, HeaderValue};
@@ -196,28 +196,20 @@ async fn handle_http(
                 ));
             };
             let payload: Value = serde_json::from_slice(&collected.to_bytes()).unwrap_or(json!({}));
+            // Same fingerprint as the heartbeat: an alert is investigated once per cooldown,
+            // whichever path sees it first (and Alertmanager group re-sends are absorbed).
             let alerts: Vec<String> = payload["alerts"]
                 .as_array()
                 .map(|arr| {
                     arr.iter()
                         .filter(|a| a["status"].as_str() == Some("firing"))
-                        .filter(|a| {
-                            let name = a["labels"]["alertname"].as_str().unwrap_or("");
-                            !name.is_empty() && name != "Watchdog"
+                        .filter_map(alert_to_anomaly)
+                        .filter(|an| {
+                            state
+                                .memory
+                                .try_claim_cooldown(&an.fingerprint, state.cfg.alert_cooldown_secs)
                         })
-                        .map(|a| {
-                            format!(
-                                "- [{}] {} (ns={} pod={}): {}",
-                                a["labels"]["severity"].as_str().unwrap_or("warning"),
-                                a["labels"]["alertname"].as_str().unwrap_or("?"),
-                                a["labels"]["namespace"].as_str().unwrap_or("-"),
-                                a["labels"]["pod"].as_str().unwrap_or("-"),
-                                a["annotations"]["summary"]
-                                    .as_str()
-                                    .or_else(|| a["annotations"]["description"].as_str())
-                                    .unwrap_or("")
-                            )
-                        })
+                        .map(|an| format!("- {}", an.summary))
                         .collect()
                 })
                 .unwrap_or_default();

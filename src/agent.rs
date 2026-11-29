@@ -142,7 +142,8 @@ impl SreAgent {
                             "namespace": { "type": "string" },
                             "pod": { "type": "string" },
                             "tail_lines": { "type": "integer", "description": "Entre 10 et 80" },
-                            "previous": { "type": "boolean", "description": "true pour lire les logs du conteneur avant crash" }
+                            "previous": { "type": "boolean", "description": "true pour lire les logs du conteneur avant crash" },
+                            "container": { "type": "string", "description": "Nom du conteneur, obligatoire si le pod en a plusieurs (voir get_pod_status)" }
                         },
                         "required": ["namespace", "pod"]
                     }
@@ -261,7 +262,8 @@ impl SreAgent {
                 let pod = args["pod"].as_str().unwrap_or("");
                 let lines = args["tail_lines"].as_u64().unwrap_or(50);
                 let prev = args["previous"].as_bool().unwrap_or(false);
-                self.k8s.get_pod_logs(ns, pod, lines, prev).await
+                let ctr = args["container"].as_str();
+                self.k8s.get_pod_logs(ns, pod, lines, prev, ctr).await
             }
             "get_namespace_events" => {
                 let ns = args["namespace"].as_str().unwrap_or("");
@@ -288,7 +290,14 @@ impl SreAgent {
                     let ns = args["namespace"].as_str().unwrap_or("");
                     let pod = args["pod"].as_str().unwrap_or("");
                     let key = format!("restart:{ns}/{pod}");
-                    if !self
+                    // Check first so a refused restart (healthy pod, wrong ns) burns no quota.
+                    if let Err(e) = self
+                        .k8s
+                        .ensure_restartable(ns, pod, &self.cfg.allowed_remediate_namespaces)
+                        .await
+                    {
+                        Ok(format!("Refusé: {e}"))
+                    } else if !self
                         .memory
                         .try_claim_cooldown(&key, self.cfg.pod_restart_cooldown_secs)
                     {

@@ -5,6 +5,31 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Alertmanager alert (API v2 or webhook payload, same labels/annotations shape) -> Anomaly.
+/// Shared by the heartbeat and the webhook so both claim the same cooldown fingerprint.
+pub fn alert_to_anomaly(a: &Value) -> Option<Anomaly> {
+    let name = a["labels"]["alertname"].as_str().unwrap_or("");
+    if name.is_empty() || name == "Watchdog" || name == "InfoInhibitor" {
+        return None;
+    }
+    let ns = a["labels"]["namespace"].as_str();
+    let pod = a["labels"]["pod"].as_str();
+    let sev = a["labels"]["severity"].as_str().unwrap_or("warning");
+    let desc = a["annotations"]["summary"]
+        .as_str()
+        .or_else(|| a["annotations"]["description"].as_str())
+        .unwrap_or("");
+    Some(Anomaly {
+        fingerprint: format!("alert:{name}:{}:{}", ns.unwrap_or(""), pod.unwrap_or("")),
+        summary: format!(
+            "Alertmanager [{sev}] {name} (ns={} pod={}): {}",
+            ns.unwrap_or("-"),
+            pod.unwrap_or("-"),
+            redact_secrets(desc)
+        ),
+    })
+}
+
 #[derive(Clone)]
 pub struct ObsClient {
     http: Client,
@@ -78,30 +103,7 @@ impl ObsClient {
             return out;
         };
         for a in arr {
-            let name = a["labels"]["alertname"].as_str().unwrap_or("");
-            if name.is_empty() || name == "Watchdog" || name == "InfoInhibitor" {
-                continue;
-            }
-            let ns = a["labels"]["namespace"].as_str().map(|s| s.to_string());
-            let pod = a["labels"]["pod"].as_str().map(|s| s.to_string());
-            let sev = a["labels"]["severity"].as_str().unwrap_or("warning");
-            let desc = a["annotations"]["summary"]
-                .as_str()
-                .or_else(|| a["annotations"]["description"].as_str())
-                .unwrap_or("");
-            out.push(Anomaly {
-                fingerprint: format!(
-                    "alert:{name}:{}:{}",
-                    ns.as_deref().unwrap_or(""),
-                    pod.as_deref().unwrap_or("")
-                ),
-                summary: format!(
-                    "Alertmanager [{sev}] {name} (ns={} pod={}): {}",
-                    ns.as_deref().unwrap_or("-"),
-                    pod.as_deref().unwrap_or("-"),
-                    redact_secrets(desc)
-                ),
-            });
+            out.extend(alert_to_anomaly(&a));
         }
         out
     }
@@ -243,5 +245,23 @@ impl ObsClient {
             bail!("discord webhook failed: HTTP {}", resp.status());
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_and_api_alerts_share_fingerprint_and_are_redacted() {
+        // Webhook payload alert (has "status") vs Alertmanager API v2 alert (no "status" string).
+        let webhook = json!({"status": "firing", "labels": {"alertname": "KubePodCrashLooping", "namespace": "media", "pod": "sonarr-0", "severity": "warning"},
+            "annotations": {"summary": "crash token=abcdef123456"}});
+        let api = json!({"labels": {"alertname": "KubePodCrashLooping", "namespace": "media", "pod": "sonarr-0"},
+            "annotations": {"description": "other text"}});
+        let a = alert_to_anomaly(&webhook).unwrap();
+        assert_eq!(a.fingerprint, alert_to_anomaly(&api).unwrap().fingerprint);
+        assert!(!a.summary.contains("abcdef123456"));
+        assert!(alert_to_anomaly(&json!({"labels": {"alertname": "Watchdog"}})).is_none());
     }
 }
