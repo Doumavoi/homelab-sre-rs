@@ -1,0 +1,25 @@
+[package]
+name = "homelab-sre"
+version = "0.1.0"
+edition = "2024"
+description = "Autonomous local-LLM SRE daemon for Kubernetes homelabs (Qwen3.5 + llama.cpp)"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+redb = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
