@@ -1067,6 +1067,16 @@ impl SreAgent {
         // Real reports: a repair done and verified by the code still went out "critical", with a
         // next step advising the patch already applied. When every action is verified, the code
         // writes the conclusion (green "resolved") and its verification becomes the evidence.
+        // Real test (maintainerr frozen): the code restarted the pod while the model's summary
+        // said "normal startup", built on stale startup events. When the code decided, say so
+        // first and present the model's text as its (possibly wrong) analysis.
+        if actions.iter().any(|a| a.contains("(décidé par le code)")) {
+            report.summary = format!(
+                "Le code a jugé l'anomalie réparable et a agi lui-même (le modèle n'avait pas agi). \
+                 Analyse du modèle, à prendre avec recul : {}",
+                report.summary
+            );
+        }
         if !verdicts.is_empty() && verdicts.iter().all(|ok| *ok) {
             report.severity = "resolved".to_string();
             report.next_step = "Rien à faire : réparé par l'agent et vérifié par le code. \
