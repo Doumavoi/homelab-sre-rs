@@ -22,6 +22,13 @@ pub struct Anomaly {
     pub summary: String,
 }
 
+#[derive(Debug, Default)]
+pub struct WorkloadHealth {
+    pub pods: usize,
+    pub ready: usize,
+    pub restarts: u64,
+}
+
 /// A Running pod not Ready for this long is considered frozen (startup/rollouts are shorter).
 const NOT_READY_GRACE_SECS: u64 = 300;
 /// A Pending pod older than this is considered stuck (unschedulable, volume, init...).
@@ -448,6 +455,37 @@ impl K8sClient {
             "anomalies_count": anomalies.len(),
             "anomalies": anomalies.iter().map(|a| &a.summary).collect::<Vec<_>>(),
         }))
+    }
+
+    /// Live (non-terminating) pods of a workload: how many, how many Ready, total container restarts.
+    pub async fn workload_health(
+        &self,
+        namespace: &str,
+        workload: &str,
+    ) -> anyhow::Result<WorkloadHealth> {
+        if !is_valid_k8s_name(namespace) {
+            bail!("invalid namespace");
+        }
+        let pods = self
+            .get_json(&format!("/api/v1/namespaces/{namespace}/pods"))
+            .await?;
+        let mut h = WorkloadHealth::default();
+        for p in pods["items"].as_array().into_iter().flatten() {
+            if workload_key(p) != workload || !p["metadata"]["deletionTimestamp"].is_null() {
+                continue;
+            }
+            h.pods += 1;
+            let cs = p["status"]["containerStatuses"].as_array();
+            if cs.is_some_and(|cs| !cs.is_empty() && cs.iter().all(|c| c["ready"] == true)) {
+                h.ready += 1;
+            }
+            h.restarts += cs
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["restartCount"].as_u64())
+                .sum::<u64>();
+        }
+        Ok(h)
     }
 
     /// Safe pod restart: checks allowlist AND verifies the pod is actually unhealthy before deleting.

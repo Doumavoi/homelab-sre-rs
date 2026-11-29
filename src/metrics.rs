@@ -10,6 +10,8 @@ pub struct SreMetrics {
     pub llm_errors_total: AtomicU64,
     pub tool_calls_total: AtomicU64,
     pub remediations_total: AtomicU64,
+    pub remediations_verified_total: AtomicU64,
+    pub remediations_failed_total: AtomicU64,
     pub discord_notifications_total: AtomicU64,
     pub cluster_healthy: AtomicU64,
 }
@@ -59,6 +61,18 @@ impl SreMetrics {
                 "counter",
                 "Safe autonomous remediations executed (pod restarts / failed job cleanups).",
                 self.remediations_total.load(Ordering::Relaxed),
+            ),
+            (
+                "homelab_sre_remediations_verified_total",
+                "counter",
+                "Pod restarts whose workload was verified healthy afterwards.",
+                self.remediations_verified_total.load(Ordering::Relaxed),
+            ),
+            (
+                "homelab_sre_remediations_failed_total",
+                "counter",
+                "Pod restarts after which the workload was still unhealthy (escalated as critical).",
+                self.remediations_failed_total.load(Ordering::Relaxed),
             ),
             (
                 "homelab_sre_discord_notifications_total",

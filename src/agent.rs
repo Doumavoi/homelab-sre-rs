@@ -250,7 +250,12 @@ impl SreAgent {
         Value::Array(tools)
     }
 
-    async fn execute_tool(&self, name: &str, args: &Value) -> String {
+    async fn execute_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        restarted: &mut Vec<(String, String)>,
+    ) -> String {
         self.metrics
             .tool_calls_total
             .fetch_add(1, Ordering::Relaxed);
@@ -333,6 +338,9 @@ impl SreAgent {
                                 self.metrics
                                     .remediations_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                if let Ok(workload) = check {
+                                    restarted.push((ns.to_string(), workload));
+                                }
                                 Ok(msg)
                             }
                             Err(e) => Err(e),
@@ -370,6 +378,53 @@ impl SreAgent {
         }
     }
 
+    /// Code-level check after a restart (no LLM turn): the workload must come back Ready with
+    /// zero restarts for the whole window, otherwise the report is escalated to critical.
+    async fn verify_restart(&self, ns: &str, workload: &str, report: &mut AgentReport) {
+        const STEP: u64 = 15;
+        const WINDOW: u64 = 120;
+        let mut last = None;
+        let mut waited = 0;
+        while waited < WINDOW {
+            tokio::time::sleep(Duration::from_secs(STEP)).await;
+            waited += STEP;
+            let h = self.k8s.workload_health(ns, workload).await.ok();
+            if h.as_ref().is_some_and(|h| h.restarts > 0) {
+                last = h; // crashed again: no need to wait the full window
+                break;
+            }
+            last = h;
+        }
+        let ok = last
+            .as_ref()
+            .is_some_and(|h| h.pods > 0 && h.ready == h.pods && h.restarts == 0);
+        if ok {
+            self.metrics
+                .remediations_verified_total
+                .fetch_add(1, Ordering::Relaxed);
+            report.action_taken += &format!(" | Vérifié ({waited}s après) : {ns}/{workload} sain.");
+        } else {
+            self.metrics
+                .remediations_failed_total
+                .fetch_add(1, Ordering::Relaxed);
+            let state = last.map_or("état illisible".to_string(), |h| {
+                format!(
+                    "{}/{} pods prêts, {} redémarrage(s)",
+                    h.ready, h.pods, h.restarts
+                )
+            });
+            warn!(ns, workload, %state, "restart did not fix the workload");
+            report.severity = "critical".to_string();
+            report.action_taken += &format!(
+                " | ÉCHEC de vérification ({waited}s après) : {ns}/{workload} toujours en panne ({state})."
+            );
+            report.next_step = format!(
+                "Intervention humaine requise : la panne revient après redémarrage, la cause n'est pas un état passager. {}",
+                report.next_step
+            );
+        }
+    }
+
     pub async fn investigate(
         &self,
         trigger: &str,
@@ -386,6 +441,7 @@ impl SreAgent {
         ];
         let tools = self.tool_definitions();
         let mut seen_calls: HashSet<String> = HashSet::new();
+        let mut restarted: Vec<(String, String)> = Vec::new();
         let mut total_tool_calls = 0usize;
         let mut final_content = String::new();
 
@@ -456,7 +512,7 @@ impl SreAgent {
                     "Cet appel d'outil identique a déjà été exécuté. Ne le répète pas : agis (ex. restart_pod si bloqué) ou renvoie directement le rapport JSON final.".to_string()
                 } else {
                     let parsed_args: Value = serde_json::from_str(raw_args).unwrap_or(json!({}));
-                    self.execute_tool(fname, &parsed_args).await
+                    self.execute_tool(fname, &parsed_args, &mut restarted).await
                 };
                 messages.push(json!({
                     "role": "tool",
@@ -466,7 +522,10 @@ impl SreAgent {
             }
         }
 
-        let report = parse_agent_report(&final_content, trigger, total_tool_calls);
+        let mut report = parse_agent_report(&final_content, trigger, total_tool_calls);
+        for (ns, workload) in &restarted {
+            self.verify_restart(ns, workload, &mut report).await;
+        }
         self.memory.record_incident(&IncidentRecord {
             timestamp: now_secs(),
             trigger: trigger.to_string(),

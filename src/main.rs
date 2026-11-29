@@ -157,6 +157,12 @@ async fn handle_http(
                 }),
             ))
         }
+        // On-demand heartbeat (same code path as the timer), used by the chaos test suite.
+        (Method::POST, "/heartbeat") => {
+            let st = Arc::clone(&state);
+            tokio::spawn(async move { run_heartbeat_once(&st).await });
+            Ok(json_resp(StatusCode::ACCEPTED, json!({"accepted": true})))
+        }
         (Method::POST, "/ask") => {
             let Ok(collected) = req.into_body().collect().await else {
                 return Ok(json_resp(
