@@ -22,6 +22,69 @@ pub struct Anomaly {
     pub summary: String,
 }
 
+/// A Running pod not Ready for this long is considered frozen (startup/rollouts are shorter).
+const NOT_READY_GRACE_SECS: u64 = 300;
+/// A Pending pod older than this is considered stuck (unschedulable, volume, init...).
+const PENDING_GRACE_SECS: u64 = 600;
+
+/// Parse a Kubernetes RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`, optional fraction) to epoch secs.
+fn parse_k8s_time(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[10] != b'T' || !s.ends_with('Z') {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    // days_from_civil (Howard Hinnant)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
+/// Frozen (Running but not Ready) or stuck Pending pods, which the waiting-reason scan misses.
+fn pod_stuck_reason(p: &Value, now: u64) -> Option<String> {
+    if !p["metadata"]["deletionTimestamp"].is_null() {
+        return None; // terminating, not stuck
+    }
+    let conds = p["status"]["conditions"].as_array()?;
+    let cond = |t: &str| conds.iter().find(|c| c["type"].as_str() == Some(t));
+    let age_of = |c: &Value| {
+        c["lastTransitionTime"]
+            .as_str()
+            .and_then(parse_k8s_time)
+            .map(|t| now.saturating_sub(t))
+    };
+    match p["status"]["phase"].as_str()? {
+        "Running" => {
+            let ready = cond("Ready")?;
+            (ready["status"].as_str() == Some("False") && age_of(ready)? >= NOT_READY_GRACE_SECS)
+                .then(|| "NotReady".to_string())
+        }
+        "Pending" => {
+            let since = p["metadata"]["creationTimestamp"]
+                .as_str()
+                .and_then(parse_k8s_time)?;
+            if now.saturating_sub(since) < PENDING_GRACE_SECS {
+                return None;
+            }
+            let why = cond("PodScheduled")
+                .filter(|c| c["status"].as_str() == Some("False"))
+                .and_then(|c| c["reason"].as_str())
+                .or_else(|| {
+                    p["status"]["containerStatuses"][0]["state"]["waiting"]["reason"].as_str()
+                })
+                .unwrap_or("Unknown");
+            Some(format!("Pending({why})"))
+        }
+        _ => None,
+    }
+}
+
 fn is_valid_k8s_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
@@ -94,6 +157,10 @@ impl K8sClient {
     /// Proactive cluster health scan: unhealthy pods, failed jobs, and Degraded ArgoCD apps.
     pub async fn scan_anomalies(&self) -> Vec<Anomaly> {
         let mut anomalies = Vec::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
 
         // 1. Pods across all namespaces
         if let Ok(pods) = self.get_json("/api/v1/pods").await
@@ -136,6 +203,9 @@ impl K8sClient {
                             reason = Some("OOMKilled".to_string());
                         }
                     }
+                }
+                if reason.is_none() {
+                    reason = pod_stuck_reason(p, now);
                 }
                 if let Some(r) = reason {
                     anomalies.push(Anomaly {
@@ -399,5 +469,58 @@ impl K8sClient {
             ))
             .await?;
         Ok(format!("deleted failed job {namespace}/{job} ({res})"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_k8s_timestamps() {
+        assert_eq!(parse_k8s_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_k8s_time("2026-11-29T11:09:04Z"), Some(1_795_950_544));
+        assert_eq!(
+            parse_k8s_time("2024-02-29T12:00:00.123456Z"),
+            Some(1_709_208_000)
+        );
+        assert_eq!(parse_k8s_time("garbage"), None);
+    }
+
+    #[test]
+    fn detects_frozen_and_stuck_pending_pods_only_after_grace() {
+        let t0 = parse_k8s_time("2026-11-29T11:00:00Z").unwrap();
+        let running = |ready: &str| {
+            json!({"metadata": {"creationTimestamp": "2026-11-29T10:00:00Z"},
+                "status": {"phase": "Running", "conditions": [
+                    {"type": "Ready", "status": ready, "lastTransitionTime": "2026-11-29T11:00:00Z"}]}})
+        };
+        assert_eq!(pod_stuck_reason(&running("False"), t0 + 299), None);
+        assert_eq!(
+            pod_stuck_reason(&running("False"), t0 + 300).as_deref(),
+            Some("NotReady")
+        );
+        assert_eq!(pod_stuck_reason(&running("True"), t0 + 9999), None);
+
+        let mut terminating = running("False");
+        terminating["metadata"]["deletionTimestamp"] = json!("2026-11-29T11:00:00Z");
+        assert_eq!(pod_stuck_reason(&terminating, t0 + 9999), None);
+
+        let pending = json!({"metadata": {"creationTimestamp": "2026-11-29T11:00:00Z"},
+            "status": {"phase": "Pending", "conditions": [
+                {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "lastTransitionTime": "2026-11-29T11:00:00Z"}]}});
+        assert_eq!(pod_stuck_reason(&pending, t0 + 599), None);
+        assert_eq!(
+            pod_stuck_reason(&pending, t0 + 600).as_deref(),
+            Some("Pending(Unschedulable)")
+        );
+
+        let creating = json!({"metadata": {"creationTimestamp": "2026-11-29T11:00:00Z"},
+            "status": {"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "True"}],
+                "containerStatuses": [{"state": {"waiting": {"reason": "ContainerCreating"}}}]}});
+        assert_eq!(
+            pod_stuck_reason(&creating, t0 + 600).as_deref(),
+            Some("Pending(ContainerCreating)")
+        );
     }
 }

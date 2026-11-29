@@ -4,7 +4,7 @@ Lightweight autonomous SRE daemon in Rust designed for single-node homelab Kuber
 
 ## Features
 
-- **Proactive heartbeat** (default every 15 min): scans unhealthy pods, failed jobs, `Degraded`/`Missing` ArgoCD applications, firing Alertmanager alerts, and node disk/SMART Prometheus metrics. **Zero LLM/GPU calls when the cluster is healthy.**
+- **Proactive heartbeat** (default every 15 min): scans unhealthy pods (crash loops, image pull errors, OOM, frozen Running-but-NotReady > 5 min, stuck Pending > 10 min), failed jobs, `Degraded`/`Missing` ArgoCD applications, firing Alertmanager alerts, and node disk/SMART Prometheus metrics. **Zero LLM/GPU calls when the cluster is healthy.**
 - **Reactive Alertmanager webhook** (`POST /webhook/alertmanager`): investigates firing alerts immediately (sharing the heartbeat cooldown, so each alert is investigated once per `ALERT_COOLDOWN_SECS`) using typed tools, records the incident in embedded `redb`, and posts a structured report to Discord.
 - **On-demand diagnostics** (`POST /ask`): run an ad-hoc investigation with optional Discord notification.
 - **Strict safety guardrails**:
