@@ -85,6 +85,27 @@ fn pod_stuck_reason(p: &Value, now: u64) -> Option<String> {
     }
 }
 
+/// Stable identity of the app owning a pod: `Deployment/x`, `StatefulSet/x`, `Job/x`... or the pod name.
+/// Deployment pods get a new random name on every recreation, so cooldowns must not key on it.
+fn workload_key(p: &Value) -> String {
+    let name = p["metadata"]["name"].as_str().unwrap_or("");
+    let Some(owner) = p["metadata"]["ownerReferences"]
+        .as_array()
+        .and_then(|a| a.iter().find(|o| o["controller"].as_bool() == Some(true)))
+    else {
+        return name.to_string();
+    };
+    let kind = owner["kind"].as_str().unwrap_or("Owner");
+    let oname = owner["name"].as_str().unwrap_or(name);
+    if kind == "ReplicaSet"
+        && let Some(hash) = p["metadata"]["labels"]["pod-template-hash"].as_str()
+        && let Some(deploy) = oname.strip_suffix(&format!("-{hash}"))
+    {
+        return format!("Deployment/{deploy}");
+    }
+    format!("{kind}/{oname}")
+}
+
 fn is_valid_k8s_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
@@ -209,7 +230,9 @@ impl K8sClient {
                 }
                 if let Some(r) = reason {
                     anomalies.push(Anomaly {
-                        fingerprint: format!("pod:{ns}/{name}:{r}"),
+                        // Per workload, not per pod name: a recreated pod with the same issue
+                        // stays in cooldown instead of triggering a new investigation.
+                        fingerprint: format!("pod:{ns}/{}:{r}", workload_key(p)),
                         summary: format!("Pod {ns}/{name} in abnormal state: {r} (phase={phase})"),
                     });
                 }
@@ -318,6 +341,7 @@ impl K8sClient {
         Ok(json!({
             "namespace": namespace,
             "pod": pod,
+            "workload": workload_key(&p),
             "phase": p["status"]["phase"],
             "node": p["spec"]["nodeName"],
             "containers": containers,
@@ -442,12 +466,13 @@ impl K8sClient {
     }
 
     /// Allowlist + "never restart a healthy pod" check, without side effects.
+    /// Returns the pod's workload key (stable across pod recreations) for cooldowns.
     pub async fn ensure_restartable(
         &self,
         namespace: &str,
         pod: &str,
         allowed_namespaces: &HashSet<String>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<String> {
         if !is_valid_k8s_name(namespace) || !is_valid_k8s_name(pod) {
             bail!("invalid namespace or pod name");
         }
@@ -463,7 +488,7 @@ impl K8sClient {
         if all_ready && status["phase"].as_str() == Some("Running") {
             bail!("refusing to restart healthy Running pod {namespace}/{pod}");
         }
-        Ok(())
+        Ok(status["workload"].as_str().unwrap_or(pod).to_string())
     }
 
     /// Safe cleanup of a Failed job inside an allowlisted namespace.
@@ -498,6 +523,26 @@ impl K8sClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_key_is_stable_across_pod_recreation() {
+        let rs = |pod: &str| {
+            json!({"metadata": {"name": pod, "labels": {"pod-template-hash": "7fb94d9889"},
+                "ownerReferences": [{"kind": "ReplicaSet", "name": "sre-chaos-freeze-7fb94d9889", "controller": true}]}})
+        };
+        assert_eq!(
+            workload_key(&rs("sre-chaos-freeze-7fb94d9889-hqwc7")),
+            "Deployment/sre-chaos-freeze"
+        );
+        assert_eq!(
+            workload_key(&rs("sre-chaos-freeze-7fb94d9889-zzzzz")),
+            "Deployment/sre-chaos-freeze"
+        );
+        let sts = json!({"metadata": {"name": "sonarr-0",
+            "ownerReferences": [{"kind": "StatefulSet", "name": "sonarr", "controller": true}]}});
+        assert_eq!(workload_key(&sts), "StatefulSet/sonarr");
+        assert_eq!(workload_key(&json!({"metadata": {"name": "bare"}})), "bare");
+    }
 
     #[test]
     fn parses_k8s_timestamps() {

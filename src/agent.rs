@@ -298,20 +298,24 @@ impl SreAgent {
                 } else {
                     let ns = args["namespace"].as_str().unwrap_or("");
                     let pod = args["pod"].as_str().unwrap_or("");
-                    let key = format!("restart:{ns}/{pod}");
                     // Check first so a refused restart (healthy pod, wrong ns) burns no quota.
-                    if let Err(e) = self
+                    // Cooldown keyed per workload: a Deployment's next pod has a new name.
+                    let check = self
                         .k8s
                         .ensure_restartable(ns, pod, &self.cfg.allowed_remediate_namespaces)
-                        .await
-                    {
+                        .await;
+                    if let Err(e) = &check {
                         Ok(format!("Refusé: {e}"))
-                    } else if !self
-                        .memory
-                        .try_claim_cooldown(&key, self.cfg.pod_restart_cooldown_secs)
+                    } else if let Ok(workload) = &check
+                        && !self.memory.try_claim_cooldown(
+                            &format!("restart:{ns}/{workload}"),
+                            self.cfg.pod_restart_cooldown_secs,
+                        )
                     {
                         Ok(format!(
-                            "Refusé: cooldown actif pour {ns}/{pod} (max 1 restart / {}s).",
+                            "Refusé: cooldown actif pour {ns}/{workload} (max 1 restart / {}s) : \
+                             la panne revient après redémarrage, ce n'est pas un état passager. \
+                             Ne réessaie pas, signale-le comme nécessitant une correction humaine/Git.",
                             self.cfg.pod_restart_cooldown_secs
                         ))
                     } else if !self.memory.check_and_record_global_restart(
