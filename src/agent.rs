@@ -728,7 +728,7 @@ impl SreAgent {
 
     /// After unsticking: a new operation started after our action must reach Succeeded with the
     /// app Synced; Failed/Error, or still nothing after the window, escalates.
-    async fn verify_argocd(&self, app: &str, acted: u64, report: &mut AgentReport) {
+    async fn verify_argocd(&self, app: &str, acted: u64, report: &mut AgentReport) -> bool {
         const STEP: u64 = 10;
         // Real test: timing from the start of verification missed the new operation, launched
         // minutes earlier while the model kept investigating. Compare with the action time.
@@ -783,12 +783,13 @@ impl SreAgent {
                  en échec dans l'UI ArgoCD et corriger via Git ; ne pas relancer de déblocage."
             );
         }
+        ok
     }
 
     /// Code-level check after a restart (no LLM turn). Stops early both ways: healthy on two
     /// checks in a row (~20 s) or crashed again; slow starters get up to VERIFY_WINDOW_SECS.
     /// Otherwise the report is escalated to critical.
-    async fn verify_restart(&self, ns: &str, workload: &str, report: &mut AgentReport) {
+    async fn verify_restart(&self, ns: &str, workload: &str, report: &mut AgentReport) -> bool {
         const STEP: u64 = 10;
         let healthy = |h: &WorkloadHealth| h.pods > 0 && h.ready == h.pods && h.restarts == 0;
         let mut last = None;
@@ -850,6 +851,7 @@ impl SreAgent {
                 dépendances) et corriger via Git ; ne pas relancer de redémarrage."
                     .to_string();
         }
+        ok
     }
 
     pub async fn investigate(
@@ -1022,15 +1024,32 @@ impl SreAgent {
             }
         }
         let mut report = parse_agent_report(&final_content, trigger, total_tool_calls);
+        let mut verdicts: Vec<bool> = Vec::new();
         // Chaos suite: the model wrote "restart triggered for all pods" while the code had
         // refused every one. What was done is a fact the code knows, not something to generate.
         report.action_taken = actions_summary(&actions);
         ground_report(&mut report, &corpus);
         for (ns, workload) in &restarted {
-            self.verify_restart(ns, workload, &mut report).await;
+            verdicts.push(self.verify_restart(ns, workload, &mut report).await);
         }
         for (app, acted) in &unstuck {
-            self.verify_argocd(app, *acted, &mut report).await;
+            verdicts.push(self.verify_argocd(app, *acted, &mut report).await);
+        }
+        // Real reports: a repair done and verified by the code still went out "critical", with a
+        // next step advising the patch already applied. When every action is verified, the code
+        // writes the conclusion (green "resolved") and its verification becomes the evidence.
+        if !verdicts.is_empty() && verdicts.iter().all(|ok| *ok) {
+            report.severity = "resolved".to_string();
+            report.next_step = "Rien à faire : réparé par l'agent et vérifié par le code. \
+                                Si la panne revient, l'agent escaladera."
+                .to_string();
+            report.evidence.extend(
+                report
+                    .action_taken
+                    .split(" | ")
+                    .filter(|s| s.starts_with("Vérifié"))
+                    .map(|s| format!("{s} (vérification du code)")),
+            );
         }
         self.memory.record_incident(&IncidentRecord {
             timestamp: now_secs(),
@@ -1194,12 +1213,6 @@ fn ground_report(report: &mut AgentReport, corpus: &str) {
         let q = normalize(q);
         q.chars().count() >= 8 && corpus.contains(&q)
     });
-    if report.evidence.is_empty() {
-        report.summary = format!(
-            "[Non étayé : aucune citation vérifiable dans les sorties d'outils] {}",
-            report.summary
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1228,7 +1241,7 @@ mod tests {
             rep.evidence,
             vec!["FATAL variable DATABASE_URL non définie".to_string()]
         );
-        assert!(!rep.summary.starts_with("[Non étayé"));
+        assert_eq!(rep.summary, "env manquante");
 
         let mut invented = parse_agent_report(
             r#"{"summary":"lenteur kine","evidence":["Slow SQL détecté 72 fois"]}"#,
@@ -1236,7 +1249,7 @@ mod tests {
             0,
         );
         ground_report(&mut invented, corpus);
-        assert!(invented.evidence.is_empty() && invented.summary.starts_with("[Non étayé"));
+        assert!(invented.evidence.is_empty() && invented.summary == "lenteur kine");
     }
 
     #[test]
