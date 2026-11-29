@@ -6,6 +6,7 @@ description = "Autonomous local-LLM SRE daemon for Kubernetes homelabs (Qwen3.5 
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 bytes = "1"
 http = "1"
 http-body-util = "0.1"

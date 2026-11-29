@@ -541,6 +541,14 @@ impl K8sClient {
         anomalies
     }
 
+    pub async fn get_pod_raw(&self, namespace: &str, pod: &str) -> anyhow::Result<Value> {
+        if !is_valid_k8s_name(namespace) || !is_valid_k8s_name(pod) {
+            bail!("invalid namespace or pod name");
+        }
+        self.get_json(&format!("/api/v1/namespaces/{namespace}/pods/{pod}"))
+            .await
+    }
+
     pub async fn get_argocd_app(&self, name: &str) -> anyhow::Result<Value> {
         if !is_valid_k8s_name(name) {
             bail!("invalid application name");

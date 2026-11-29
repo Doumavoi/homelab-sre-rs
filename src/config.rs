@@ -26,6 +26,9 @@ pub struct Config {
     /// ArgoCD API (local account homelab-sre, get + sync) to unstick frozen syncs.
     pub argocd_url: String,
     pub argocd_token: Option<String>,
+    /// GitHub fine-grained token (homelab repo: contents, pulls, issues) for GitOps fixes.
+    pub github_token: Option<String>,
+    pub github_repo: String,
     pub state_db_path: String,
     pub runbook_path: Option<String>,
 }
@@ -113,6 +116,8 @@ impl Config {
                 "http://argocd-server.argocd.svc.cluster.local",
             ),
             argocd_token: env_opt("ARGOCD_TOKEN"),
+            github_token: env_opt("GITHUB_TOKEN"),
+            github_repo: env_or("GITHUB_REPO", "Doumavoi/homelab"),
             state_db_path: env_or("STATE_DB_PATH", "/data/state.redb"),
             runbook_path: env_opt("RUNBOOK_PATH"),
         }

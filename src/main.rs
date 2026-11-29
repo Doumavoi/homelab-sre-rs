@@ -1,6 +1,7 @@
 mod agent;
 mod argocd;
 mod config;
+mod gitops;
 mod k8s;
 mod memory;
 mod metrics;

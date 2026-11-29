@@ -1,9 +1,11 @@
 use crate::argocd::ArgoClient;
 use crate::config::Config;
+use crate::gitops::{GithubClient, raised_memory_limit, set_scalar};
 use crate::k8s::{K8sClient, WorkloadHealth, argocd_stuck_sync, unhealthy_workloads};
 use crate::memory::{IncidentRecord, MemoryStore};
 use crate::metrics::SreMetrics;
 use crate::observability::ObsClient;
+use crate::redact::redact_secrets;
 use anyhow::{Context, bail};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -39,6 +41,8 @@ pub struct SreAgent {
     metrics: Arc<SreMetrics>,
     /// Present only when ARGOCD_TOKEN is configured.
     argo: Option<ArgoClient>,
+    /// Present only when GITHUB_TOKEN is configured.
+    github: Option<GithubClient>,
 }
 
 fn now_secs() -> u64 {
@@ -64,8 +68,13 @@ impl SreAgent {
             Some(t) => Some(ArgoClient::new(&cfg.argocd_url, t.clone())?),
             None => None,
         };
+        let github = match &cfg.github_token {
+            Some(t) => Some(GithubClient::new(&cfg.github_repo, t.clone())?),
+            None => None,
+        };
         Ok(Self {
             argo,
+            github,
             cfg,
             llm_http,
             k8s,
@@ -106,8 +115,11 @@ impl SreAgent {
              → Ne redémarre PAS si l'état fautif survivrait (fichier sur un `persistentVolumeClaim` ou `hostPath`) ou si la cause est \
              dans la définition : variable/secret manquant, mauvaise image ou tag, OOM répété (limite trop basse), sonde mal réglée, \
              dépendance externe en panne. Dans ces cas : rapport + correctif Git précis.\n\
-             `delete_failed_job` : uniquement pour un Job en échec dont la cause est passagère.
-\n             `unstick_argocd_sync` : si une Application ArgoCD a une « synchro figée », débloque-la toi-même (le code vérifie qu'elle est réellement figée)."
+             `delete_failed_job` : uniquement pour un Job en échec dont la cause est passagère.\n\
+             `unstick_argocd_sync` : si une Application ArgoCD a une « synchro figée », débloque-la toi-même (le code vérifie qu'elle est réellement figée).\n\
+             Correctifs GitOps (un humain relit et merge, tu n'écris jamais de YAML) : conteneur OOMKilled → `propose_memory_limit_pr` \
+             (le code double la limite et ouvre la PR) ; autre bug de définition sans correctif sûr (variable/secret manquant, nodeSelector, \
+             image, sonde) → `open_git_issue` avec ton diagnostic."
         } else {
             "Mode lecture seule strict : n'exécute aucune action de remédiation."
         };
@@ -283,6 +295,42 @@ impl SreAgent {
             }));
         }
 
+        if self.cfg.auto_remediate && self.github.is_some() {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "propose_memory_limit_pr",
+                    "description": "Conteneur OOMKilled : le code vérifie l'OOM, retrouve le values.yaml de l'app dans Git, double la limite mémoire (plafond 4Gi) et ouvre une PR sur une branche sre/*. Un humain merge.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "namespace": { "type": "string" },
+                            "pod": { "type": "string" },
+                            "container": { "type": "string", "description": "Conteneur OOMKilled (vide = le premier OOMKilled du pod)" }
+                        },
+                        "required": ["namespace", "pod"]
+                    }
+                }
+            }));
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "open_git_issue",
+                    "description": "Bug de définition sans correctif automatique sûr : ouvre une issue GitHub (repo homelab) avec ton diagnostic et l'état du pod constaté par le code. Une seule issue ouverte par app.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "namespace": { "type": "string" },
+                            "pod": { "type": "string" },
+                            "title": { "type": "string", "description": "Titre court du problème" },
+                            "diagnosis": { "type": "string", "description": "Cause, preuves et correctif Git proposé" }
+                        },
+                        "required": ["namespace", "pod", "title", "diagnosis"]
+                    }
+                }
+            }));
+        }
+
         Value::Array(tools)
     }
 
@@ -444,6 +492,19 @@ impl SreAgent {
                     },
                 }
             }
+            "propose_memory_limit_pr" => {
+                let ns = args["namespace"].as_str().unwrap_or("");
+                let pod = args["pod"].as_str().unwrap_or("");
+                let ctr = args["container"].as_str().unwrap_or("");
+                self.tool_memory_pr(ns, pod, ctr).await
+            }
+            "open_git_issue" => {
+                let ns = args["namespace"].as_str().unwrap_or("");
+                let pod = args["pod"].as_str().unwrap_or("");
+                let title = args["title"].as_str().unwrap_or("");
+                let diag = args["diagnosis"].as_str().unwrap_or("");
+                self.tool_issue(ns, pod, title, diag).await
+            }
             "delete_failed_job" => {
                 if !self.cfg.auto_remediate {
                     Ok("Refusé: AUTO_REMEDIATE est désactivé.".into())
@@ -472,6 +533,148 @@ impl SreAgent {
             Ok(out) => out,
             Err(err) => format!("Erreur outil {name}: {err}"),
         }
+    }
+
+    /// OOM → PR doubling the memory limit. Every decision is the code's: OOM really observed,
+    /// file found through the ArgoCD Application, one PR in flight per container, 24 h cooldown.
+    async fn tool_memory_pr(&self, ns: &str, pod: &str, ctr: &str) -> anyhow::Result<String> {
+        let Some(gh) = &self.github else {
+            return Ok("Refusé: aucun token GitHub configuré.".into());
+        };
+        if !self.cfg.auto_remediate {
+            return Ok("Refusé: AUTO_REMEDIATE est désactivé.".into());
+        }
+        let p = self.k8s.get_pod_raw(ns, pod).await?;
+        let oom = p["status"]["containerStatuses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| {
+                (ctr.is_empty() || c["name"] == ctr)
+                    && (c["lastState"]["terminated"]["reason"] == "OOMKilled"
+                        || c["state"]["terminated"]["reason"] == "OOMKilled")
+            });
+        let Some(oom) = oom else {
+            return Ok(format!(
+                "Refusé: aucun OOMKilled constaté sur {ns}/{pod} : la limite mémoire n'est pas en cause."
+            ));
+        };
+        let container = oom["name"].as_str().unwrap_or("app").to_string();
+        let labels = &p["metadata"]["labels"];
+        let (Some(app), Some(ctrl)) = (
+            labels["app.kubernetes.io/instance"].as_str(),
+            labels["app.kubernetes.io/controller"].as_str(),
+        ) else {
+            return Ok("Refusé: pod hors chart bjw-s app-template (pas de labels instance/controller) : correctif à faire à la main.".into());
+        };
+        let Some(path) = self
+            .k8s
+            .get_argocd_app(app)
+            .await
+            .ok()
+            .and_then(|a| crate::gitops::values_file_path(&a))
+        else {
+            return Ok(format!(
+                "Refusé: aucune Application ArgoCD '{app}' avec un values.yaml dans Git."
+            ));
+        };
+        let branch = format!("sre/oom-{app}-{container}");
+        if let Some(url) = gh.open_pr_for(&branch).await? {
+            return Ok(format!(
+                "Refusé: une PR est déjà ouverte pour ce correctif : {url}"
+            ));
+        }
+        let key = format!("gitpr:{app}:{container}");
+        if !self.memory.try_claim_cooldown(&key, 86_400) {
+            return Ok("Refusé: PR déjà proposée pour ce conteneur il y a moins de 24h.".into());
+        }
+        let (doc, sha) = gh.get_file(&path).await?;
+        let ypath = [
+            "controllers",
+            ctrl,
+            "containers",
+            &container,
+            "resources",
+            "limits",
+            "memory",
+        ];
+        let edit = set_scalar(&doc, &ypath, "x").and_then(|(_, old)| {
+            let new = raised_memory_limit(&old).ok_or(format!(
+                "limite actuelle {old} : déjà au plafond de 4Gi ou unité non gérée"
+            ))?;
+            set_scalar(&doc, &ypath, &new).map(|(d, _)| (d, old, new))
+        });
+        let (new_doc, old, new) = match edit {
+            Ok(e) => e,
+            Err(e) => {
+                self.memory.release_cooldown(&key);
+                return Ok(format!(
+                    "Refusé: {e} ({path}) : correctif à faire à la main."
+                ));
+            }
+        };
+        let title = format!("fix({app}): limite mémoire {container} {old} → {new} (OOMKilled)");
+        let body = format!(
+            "Proposé par **homelab-sre** (Qwen3.5-9B local) après un **OOMKilled constaté par le code**.\n\n\
+             - Pod : `{ns}/{pod}`, conteneur `{container}`\n\
+             - Dernier OOMKilled : {}\n\
+             - Redémarrages : {}\n\
+             - Fichier : `{path}` (`{}`)\n\n\
+             Limite doublée, plafonnée à 4Gi. **À relire et merger par un humain** : ArgoCD l'appliquera au merge.",
+            oom["lastState"]["terminated"]["finishedAt"]
+                .as_str()
+                .unwrap_or("?"),
+            oom["restartCount"].as_u64().unwrap_or(0),
+            ypath.join(".")
+        );
+        let url = gh
+            .open_pr(&branch, &path, &new_doc, &sha, &title, &body)
+            .await?;
+        Ok(format!("PR ouverte ({old} → {new}) : {url}"))
+    }
+
+    /// Definition bug with no safe automatic fix → one GitHub issue per app, 24 h cooldown.
+    async fn tool_issue(
+        &self,
+        ns: &str,
+        pod: &str,
+        title: &str,
+        diagnosis: &str,
+    ) -> anyhow::Result<String> {
+        let Some(gh) = &self.github else {
+            return Ok("Refusé: aucun token GitHub configuré.".into());
+        };
+        if !self.cfg.auto_remediate {
+            return Ok("Refusé: AUTO_REMEDIATE est désactivé.".into());
+        }
+        let status = self.k8s.get_pod_status(ns, pod).await?;
+        let raw = self.k8s.get_pod_raw(ns, pod).await?;
+        let app = raw["metadata"]["labels"]["app.kubernetes.io/instance"]
+            .as_str()
+            .unwrap_or(pod)
+            .to_string();
+        let prefix = format!("[homelab-sre] {ns}/{app}:");
+        if let Some(url) = gh.open_issue_with_prefix(&prefix).await? {
+            return Ok(format!(
+                "Refusé: une issue est déjà ouverte pour {ns}/{app} : {url}"
+            ));
+        }
+        if !self
+            .memory
+            .try_claim_cooldown(&format!("gitissue:{ns}/{app}"), 86_400)
+        {
+            return Ok("Refusé: issue déjà ouverte pour cette app il y a moins de 24h.".into());
+        }
+        let title = format!("{prefix} {}", title.chars().take(100).collect::<String>());
+        let body = format!(
+            "Diagnostic de **homelab-sre** (Qwen3.5-9B local) :\n\n{}\n\n\
+             État du pod `{ns}/{pod}` constaté par le code :\n```json\n{}\n```\n\n\
+             _Aucun correctif automatique sûr : à traiter par un humain via Git._",
+            redact_secrets(diagnosis),
+            redact_secrets(&serde_json::to_string_pretty(&status).unwrap_or_default())
+        );
+        let url = gh.create_issue(&title, &body).await?;
+        Ok(format!("Issue ouverte : {url}"))
     }
 
     /// After unsticking: a new operation started after our action must reach Succeeded with the
@@ -695,7 +898,11 @@ impl SreAgent {
                         .await;
                     if matches!(
                         fname,
-                        "restart_pod" | "delete_failed_job" | "unstick_argocd_sync"
+                        "restart_pod"
+                            | "delete_failed_job"
+                            | "unstick_argocd_sync"
+                            | "propose_memory_limit_pr"
+                            | "open_git_issue"
                     ) {
                         let target = parsed_args["pod"]
                             .as_str()

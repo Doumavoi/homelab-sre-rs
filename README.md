@@ -37,6 +37,8 @@ Lightweight autonomous SRE daemon in Rust designed for single-node homelab Kuber
 8. `restart_pod` (guarded)
 9. `delete_failed_job` (guarded)
 10. `unstick_argocd_sync` (guarded, needs `ARGOCD_TOKEN`)
+11. `propose_memory_limit_pr` (needs `GITHUB_TOKEN`): OOM verified in code, one-line edit of the app values.yaml found via its ArgoCD Application, limit x2 capped at 4Gi, PR on a `sre/*` branch (never main)
+12. `open_git_issue` (needs `GITHUB_TOKEN`): one issue per app for definition bugs without a safe automatic fix
 
 ## Environment Variables
 
@@ -61,6 +63,8 @@ Lightweight autonomous SRE daemon in Rust designed for single-node homelab Kuber
 | `DNS_PROBE_SERVER` | `192.168.1.18:53` | DNS server probed each heartbeat (resolves cloudflare.com) |
 | `ARGOCD_URL` | `http://argocd-server.argocd.svc.cluster.local` | ArgoCD API (insecure HTTP in-cluster) |
 | `ARGOCD_TOKEN` | *(unset)* | API key of the `homelab-sre` local account (get + sync); enables `unstick_argocd_sync` |
+| `GITHUB_TOKEN` | *(unset)* | Fine-grained token (homelab repo: contents, pull requests, issues) |
+| `GITHUB_REPO` | `Doumavoi/homelab` | GitOps repository |
 | `CASCADE_THRESHOLD` | `4` | Distinct unhealthy workloads at once that block all restarts (probable shared cause) |
 | `STATE_DB_PATH` | `/data/state.redb` | Embedded `redb` database path |
 | `RUNBOOK_PATH` | *(unset)* | Optional path to local incidents runbook Markdown file |
