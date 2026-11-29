@@ -113,6 +113,82 @@ fn workload_key(p: &Value) -> String {
     format!("{kind}/{oname}")
 }
 
+/// Code-enforced "does deleting this pod actually fix it?" rule: the LLM picks a typed motive,
+/// this checks it against the pod's real state. Err = refusal text shown to the LLM.
+fn restart_rationale(p: &Value, kind: &str, state_path: Option<&str>) -> Result<(), String> {
+    const ESCALATE: &str = "Ne redémarre pas : escalade (correction humaine/Git).";
+    if p["status"]["phase"].as_str() == Some("Pending") {
+        return Err(format!(
+            "pod Pending, il n'a jamais tourné : le recréer ne change rien (cause : planification, volume ou image). {ESCALATE}"
+        ));
+    }
+    let containers: Vec<&Value> = p["spec"]["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    match kind {
+        "etat_local_emptydir" => {
+            let path = state_path.filter(|s| s.starts_with('/')).ok_or(
+                "state_path (chemin absolu du fichier fautif) est obligatoire pour etat_local_emptydir",
+            )?;
+            // Longest mountPath containing the path decides which volume holds the state.
+            let mount = containers
+                .iter()
+                .flat_map(|c| c["volumeMounts"].as_array().into_iter().flatten())
+                .filter_map(|m| Some((m["mountPath"].as_str()?, m["name"].as_str()?)))
+                .filter(|(mp, _)| {
+                    let mp = mp.trim_end_matches('/');
+                    path == mp || path.starts_with(&format!("{mp}/"))
+                })
+                .max_by_key(|(mp, _)| mp.len());
+            let Some((mp, vname)) = mount else {
+                return Err(format!(
+                    "{path} est dans le système de fichiers du conteneur : il est déjà remis à zéro à chaque redémarrage du conteneur, supprimer le pod n'apporte rien. {ESCALATE}"
+                ));
+            };
+            let vtype = p["spec"]["volumes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|v| v["name"].as_str() == Some(vname))
+                .and_then(|v| v.as_object()?.keys().find(|k| *k != "name").cloned())
+                .unwrap_or_else(|| "inconnu".to_string());
+            if vtype == "emptyDir" {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{path} est sur le volume '{vname}' de type {vtype} (monté sur {mp}) : il survit à la suppression du pod, un redémarrage ne réparera rien. {ESCALATE}"
+                ))
+            }
+        }
+        "processus_fige" => {
+            let crashing = p["status"]["containerStatuses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["state"]["waiting"]["reason"].as_str() == Some("CrashLoopBackOff"));
+            let not_ready = p["status"]["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["type"] == "Ready" && c["status"] == "False");
+            if crashing {
+                Err("le pod crashe en boucle, il n'est pas figé : si l'état fautif est dans un emptyDir, utilise kind=etat_local_emptydir avec state_path, sinon escalade.".to_string())
+            } else if p["status"]["phase"].as_str() == Some("Running") && not_ready {
+                Ok(())
+            } else {
+                Err(format!(
+                    "processus_fige exige un pod Running mais NotReady. {ESCALATE}"
+                ))
+            }
+        }
+        other => Err(format!(
+            "kind '{other}' invalide : etat_local_emptydir (avec state_path) ou processus_fige. Si aucun ne s'applique, un redémarrage ne réparera rien. {ESCALATE}"
+        )),
+    }
+}
+
 fn is_valid_k8s_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
@@ -503,6 +579,23 @@ impl K8sClient {
         Ok(format!("deleted unhealthy pod {namespace}/{pod} ({res})"))
     }
 
+    /// Fetch the raw pod and apply [`restart_rationale`].
+    pub async fn check_restart_rationale(
+        &self,
+        namespace: &str,
+        pod: &str,
+        kind: &str,
+        state_path: Option<&str>,
+    ) -> anyhow::Result<()> {
+        if !is_valid_k8s_name(namespace) || !is_valid_k8s_name(pod) {
+            bail!("invalid namespace or pod name");
+        }
+        let p = self
+            .get_json(&format!("/api/v1/namespaces/{namespace}/pods/{pod}"))
+            .await?;
+        restart_rationale(&p, kind, state_path).map_err(anyhow::Error::msg)
+    }
+
     /// Allowlist + "never restart a healthy pod" check, without side effects.
     /// Returns the pod's workload key (stable across pod recreations) for cooldowns.
     pub async fn ensure_restartable(
@@ -580,6 +673,64 @@ mod tests {
             "ownerReferences": [{"kind": "StatefulSet", "name": "sonarr", "controller": true}]}});
         assert_eq!(workload_key(&sts), "StatefulSet/sonarr");
         assert_eq!(workload_key(&json!({"metadata": {"name": "bare"}})), "bare");
+    }
+
+    #[test]
+    fn restart_rationale_is_enforced_against_real_pod_state() {
+        let pod = |vol: Value, phase: &str, waiting: Option<&str>, ready: &str| {
+            json!({"spec": {"containers": [{"name": "app", "volumeMounts": [{"name": "data", "mountPath": "/data"}]}],
+                    "volumes": [vol, {"name": "kube-api", "projected": {}}]},
+                "status": {"phase": phase, "conditions": [{"type": "Ready", "status": ready}],
+                    "containerStatuses": [{"state": waiting.map_or(json!({"running": {}}), |w| json!({"waiting": {"reason": w}}))}]}})
+        };
+        let empty = json!({"name": "data", "emptyDir": {}});
+        let pvc = json!({"name": "data", "persistentVolumeClaim": {"claimName": "x"}});
+        let crash = pod(empty.clone(), "Running", Some("CrashLoopBackOff"), "False");
+        assert!(restart_rationale(&crash, "etat_local_emptydir", Some("/data/index.lock")).is_ok());
+        let e = restart_rationale(
+            &pod(pvc, "Running", Some("CrashLoopBackOff"), "False"),
+            "etat_local_emptydir",
+            Some("/data/index.lock"),
+        )
+        .unwrap_err();
+        assert!(e.contains("persistentVolumeClaim"), "{e}");
+        assert!(
+            restart_rationale(&crash, "etat_local_emptydir", Some("/tmp/x.pid"))
+                .unwrap_err()
+                .contains("système de fichiers du conteneur")
+        );
+        assert!(restart_rationale(&crash, "etat_local_emptydir", None).is_err());
+        assert!(
+            restart_rationale(&crash, "processus_fige", None)
+                .unwrap_err()
+                .contains("crashe en boucle")
+        );
+        assert!(
+            restart_rationale(
+                &pod(empty.clone(), "Running", None, "False"),
+                "processus_fige",
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            restart_rationale(
+                &pod(empty.clone(), "Running", None, "True"),
+                "processus_fige",
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            restart_rationale(
+                &pod(empty.clone(), "Pending", None, "False"),
+                "etat_local_emptydir",
+                Some("/data/a")
+            )
+            .unwrap_err()
+            .contains("Pending")
+        );
+        assert!(restart_rationale(&crash, "autre", None).is_err());
     }
 
     #[test]

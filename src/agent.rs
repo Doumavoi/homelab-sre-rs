@@ -217,15 +217,21 @@ impl SreAgent {
                 "type": "function",
                 "function": {
                     "name": "restart_pod",
-                    "description": "Redémarre un pod réellement bloqué/non-prêt dans un namespace autorisé (soumis à un cooldown strict de 2h).",
+                    "description": "Supprime le pod pour qu'il soit recréé neuf (emptyDir et processus neufs). Le code refuse si le motif ne colle pas à l'état réel du pod (volume persistant, pod Pending, crash au lieu de gel...). Cooldown 2h par application.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "namespace": { "type": "string" },
                             "pod": { "type": "string" },
+                            "kind": {
+                                "type": "string",
+                                "enum": ["etat_local_emptydir", "processus_fige"],
+                                "description": "etat_local_emptydir : un fichier/état fautif (verrou, cache, PID) est sur un volume emptyDir → donne state_path. processus_fige : pod Running mais NotReady (deadlock, gel)."
+                            },
+                            "state_path": { "type": "string", "description": "Chemin absolu du fichier fautif vu dans les logs (obligatoire pour etat_local_emptydir)" },
                             "reason": { "type": "string" }
                         },
-                        "required": ["namespace", "pod", "reason"]
+                        "required": ["namespace", "pod", "kind", "reason"]
                     }
                 }
             }));
@@ -303,13 +309,25 @@ impl SreAgent {
                 } else {
                     let ns = args["namespace"].as_str().unwrap_or("");
                     let pod = args["pod"].as_str().unwrap_or("");
+                    // The model proposes, the code decides whether deleting the pod can fix it.
+                    let rationale = self
+                        .k8s
+                        .check_restart_rationale(
+                            ns,
+                            pod,
+                            args["kind"].as_str().unwrap_or(""),
+                            args["state_path"].as_str(),
+                        )
+                        .await;
                     // Check first so a refused restart (healthy pod, wrong ns) burns no quota.
                     // Cooldown keyed per workload: a Deployment's next pod has a new name.
                     let check = self
                         .k8s
                         .ensure_restartable(ns, pod, &self.cfg.allowed_remediate_namespaces)
                         .await;
-                    if let Err(e) = &check {
+                    if let Err(e) = &rationale {
+                        Ok(format!("Refusé: {e}"))
+                    } else if let Err(e) = &check {
                         Ok(format!("Refusé: {e}"))
                     } else if let Ok(workload) = &check
                         && !self.memory.try_claim_cooldown(
