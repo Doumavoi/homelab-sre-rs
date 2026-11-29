@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::k8s::{K8sClient, unhealthy_workloads};
+use crate::k8s::{K8sClient, WorkloadHealth, unhealthy_workloads};
 use crate::memory::{IncidentRecord, MemoryStore};
 use crate::metrics::SreMetrics;
 use crate::observability::ObsClient;
@@ -407,26 +407,34 @@ impl SreAgent {
         }
     }
 
-    /// Code-level check after a restart (no LLM turn): the workload must come back Ready with
-    /// zero restarts for the whole window, otherwise the report is escalated to critical.
+    /// Code-level check after a restart (no LLM turn). Stops early both ways: healthy on two
+    /// checks in a row (~20 s) or crashed again; slow starters get up to VERIFY_WINDOW_SECS.
+    /// Otherwise the report is escalated to critical.
     async fn verify_restart(&self, ns: &str, workload: &str, report: &mut AgentReport) {
         const STEP: u64 = 10;
-        const WINDOW: u64 = 60;
+        let healthy = |h: &WorkloadHealth| h.pods > 0 && h.ready == h.pods && h.restarts == 0;
         let mut last = None;
+        let mut streak = 0;
         let mut waited = 0;
-        while waited < WINDOW {
+        while waited < self.cfg.verify_window_secs {
             tokio::time::sleep(Duration::from_secs(STEP)).await;
             waited += STEP;
             let h = self.k8s.workload_health(ns, workload).await.ok();
             if h.as_ref().is_some_and(|h| h.restarts > 0) {
-                last = h; // crashed again: no need to wait the full window
+                last = h; // crashed again: fail now
                 break;
             }
+            streak = if h.as_ref().is_some_and(healthy) {
+                streak + 1
+            } else {
+                0
+            };
             last = h;
+            if streak >= 2 {
+                break; // stable: no need to wait the full window
+            }
         }
-        let ok = last
-            .as_ref()
-            .is_some_and(|h| h.pods > 0 && h.ready == h.pods && h.restarts == 0);
+        let ok = streak >= 2 && last.as_ref().is_some_and(healthy);
         if ok {
             self.metrics
                 .remediations_verified_total
