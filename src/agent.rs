@@ -990,6 +990,35 @@ impl SreAgent {
         // Real test: the model diagnosed a frozen sync correctly but did not act. A frozen sync is
         // detected and re-verified by the code, so the fix does not need the model's judgement:
         // the code applies it itself (same guardrails: re-check, cooldown, verification).
+        // Real test (maintainerr frozen, cgroup freezer): the model saw NotReady + clean logs and
+        // concluded "slow start / probe misconfigured". A pod flagged NotReady by the detector
+        // is Running, not crashing, and past the 5-min grace: restarting it is what a liveness
+        // probe would do. restart_pod's own checks (motive vs real state, cascade, cooldown,
+        // hourly cap) still apply, and the restart is verified afterwards.
+        for (ns, pod) in frozen_pods_in(prompt) {
+            let attempted = actions
+                .iter()
+                .any(|a| a.starts_with(&format!("restart_pod {ns}/{pod} ")));
+            if self.cfg.auto_remediate && !attempted {
+                let out = self
+                    .execute_tool(
+                        "restart_pod",
+                        &json!({
+                            "namespace": ns,
+                            "pod": pod,
+                            "kind": "processus_fige",
+                            "reason": "NotReady prolongé détecté par le code"
+                        }),
+                        &mut restarted,
+                        &mut unstuck,
+                    )
+                    .await;
+                actions.push(format!(
+                    "restart_pod {ns}/{pod} (décidé par le code) → {}",
+                    out.chars().take(160).collect::<String>()
+                ));
+            }
+        }
         for app in stuck_apps_in(prompt) {
             let attempted = actions
                 .iter()
@@ -1094,6 +1123,24 @@ fn actions_summary(actions: &[String]) -> String {
     } else {
         actions.join(" ; ")
     }
+}
+
+/// Pods reported NotReady (frozen) in a code-generated anomaly text
+/// ("Pod <ns>/<name> in abnormal state: NotReady (phase=Running)").
+fn frozen_pods_in(prompt: &str) -> Vec<(String, String)> {
+    prompt
+        .split("Pod ")
+        .skip(1)
+        .filter_map(|rest| {
+            let (id, after) = rest.split_once(' ')?;
+            if !after.starts_with("in abnormal state: NotReady") {
+                return None;
+            }
+            let (ns, pod) = id.split_once('/')?;
+            (crate::k8s::is_valid_k8s_name(ns) && crate::k8s::is_valid_k8s_name(pod))
+                .then(|| (ns.to_string(), pod.to_string()))
+        })
+        .collect()
 }
 
 /// ArgoCD apps reported as frozen in a code-generated anomaly text
@@ -1272,6 +1319,21 @@ mod tests {
                 .unwrap()
                 .len()
                 >= 4
+        );
+    }
+
+    #[test]
+    fn finds_notready_pods_in_detector_text_only() {
+        let p =
+            "- Pod media/maintainerr-796494865d-dpmk7 in abnormal state: NotReady (phase=Running)
+- Pod lab/x-1 in abnormal state: CrashLoopBackOff (phase=Running)
+- Pod media/../y in abnormal state: NotReady (phase=Running)";
+        assert_eq!(
+            frozen_pods_in(p),
+            vec![(
+                "media".to_string(),
+                "maintainerr-796494865d-dpmk7".to_string()
+            )]
         );
     }
 
