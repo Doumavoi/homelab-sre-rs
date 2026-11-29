@@ -135,7 +135,7 @@ impl SreAgent {
              5. Réponds en français, de façon concise et factuelle.\n\n\
              Historique récent de ta mémoire :\n{history}\n\n\
              Quand ton investigation est terminée, réponds UNIQUEMENT avec un objet JSON valide (sans markdown) contenant les clés :\n\
-             {{\"severity\":\"info|warning|critical|resolved\",\"title\":\"court\",\"summary\":\"cause probable (3 phrases max), sans affirmer ce que tes outils n'ont pas montré\",\"evidence\":[\"1 à 3 citations copiées MOT POUR MOT depuis les sorties de tes outils (le code rejette toute citation introuvable)\"],\"action_taken\":\"ce que tu as fait ou Aucune\",\"next_step\":\"action recommandée ou fichier Git à modifier\"}}"
+             {{\"severity\":\"info|warning|critical|resolved\",\"title\":\"court\",\"summary\":\"cause probable (3 phrases max), sans affirmer ce que tes outils n'ont pas montré\",\"evidence\":[\"1 à 3 citations courtes en texte brut (une ligne, pas de JSON), copiées MOT POUR MOT depuis les sorties de tes outils ; le code rejette toute citation introuvable\"],\"action_taken\":\"ce que tu as fait ou Aucune\",\"next_step\":\"action recommandée ou fichier Git à modifier\"}}"
         )
     }
 
@@ -535,6 +535,39 @@ impl SreAgent {
         }
     }
 
+    /// One extra LLM call, no tools, constrained by the report JSON schema.
+    async fn llm_json_report(&self, messages: &[Value]) -> anyhow::Result<String> {
+        let payload = json!({
+            "model": self.cfg.llm_model,
+            "temperature": 0.1,
+            "max_tokens": 900,
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": messages,
+            "response_format": report_response_format(),
+        });
+        let resp = self
+            .llm_http
+            .post(format!(
+                "{}/v1/chat/completions",
+                self.cfg.llm_url.trim_end_matches('/')
+            ))
+            .json(&payload)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            self.metrics
+                .llm_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            bail!("LLM HTTP {}", resp.status());
+        }
+        let body: Value = resp.json().await?;
+        Ok(body["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string())
+    }
+
     /// OOM → PR doubling the memory limit. Every decision is the code's: OOM really observed,
     /// file found through the ArgoCD Application, one PR in flight per container, 24 h cooldown.
     async fn tool_memory_pr(&self, ns: &str, pod: &str, ctr: &str) -> anyhow::Result<String> {
@@ -858,6 +891,8 @@ impl SreAgent {
             });
             if !is_final_turn {
                 payload["tools"] = tools.clone();
+            } else {
+                payload["response_format"] = report_response_format();
             }
 
             let resp = self
@@ -944,6 +979,19 @@ impl SreAgent {
             }
         }
 
+        // Real test (OOM): the model emitted invalid JSON (raw JSON fragments as evidence) and the
+        // whole report degraded. Re-ask once under a JSON-schema grammar: valid by construction.
+        if parse_report_json(&final_content, trigger, total_tool_calls).is_none() {
+            messages.push(json!({ "role": "assistant", "content": final_content }));
+            messages.push(json!({
+                "role": "user",
+                "content": "Ta réponse n'était pas un JSON valide. Renvoie uniquement le rapport JSON final ; \
+                            evidence = courtes citations en texte brut (une ligne chacune, pas de JSON)."
+            }));
+            if let Ok(fixed) = self.llm_json_report(&messages).await {
+                final_content = fixed;
+            }
+        }
         let mut report = parse_agent_report(&final_content, trigger, total_tool_calls);
         // Chaos suite: the model wrote "restart triggered for all pods" while the code had
         // refused every one. What was done is a fact the code knows, not something to generate.
@@ -1000,7 +1048,48 @@ fn actions_summary(actions: &[String]) -> String {
     }
 }
 
+/// llama-server JSON-schema grammar for the final report: the model cannot emit anything else.
+fn report_response_format() -> Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "sre_report",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "severity": { "type": "string", "enum": ["info", "warning", "critical", "resolved"] },
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "evidence": { "type": "array", "items": { "type": "string" }, "maxItems": 3 },
+                    "action_taken": { "type": "string" },
+                    "next_step": { "type": "string" }
+                },
+                "required": ["severity", "title", "summary", "evidence", "next_step"]
+            }
+        }
+    })
+}
+
 fn parse_agent_report(raw: &str, trigger: &str, tool_calls: usize) -> AgentReport {
+    parse_report_json(raw, trigger, tool_calls).unwrap_or_else(|| {
+        let trimmed = raw.trim();
+        AgentReport {
+            severity: "info".to_string(),
+            title: format!("Rapport SRE ({trigger})"),
+            summary: if trimmed.is_empty() {
+                "Aucun détail retourné par le modèle.".to_string()
+            } else {
+                trimmed.to_string()
+            },
+            action_taken: "Aucune".to_string(),
+            next_step: "Vérification manuelle si nécessaire".to_string(),
+            tool_calls,
+            evidence: Vec::new(),
+        }
+    })
+}
+
+fn parse_report_json(raw: &str, trigger: &str, tool_calls: usize) -> Option<AgentReport> {
     let trimmed = raw
         .trim()
         .trim_start_matches("```json")
@@ -1015,8 +1104,12 @@ fn parse_agent_report(raw: &str, trigger: &str, tool_calls: usize) -> AgentRepor
         trimmed
     };
 
-    if let Ok(v) = serde_json::from_str::<Value>(candidate) {
-        return AgentReport {
+    let v = serde_json::from_str::<Value>(candidate).ok()?;
+    if !v.is_object() {
+        return None;
+    }
+    {
+        Some(AgentReport {
             severity: v["severity"].as_str().unwrap_or("info").to_string(),
             title: v["title"]
                 .as_str()
@@ -1035,21 +1128,7 @@ fn parse_agent_report(raw: &str, trigger: &str, tool_calls: usize) -> AgentRepor
                 .filter_map(|e| e.as_str().map(String::from))
                 .take(5)
                 .collect(),
-        };
-    }
-
-    AgentReport {
-        severity: "info".to_string(),
-        title: format!("Rapport SRE ({trigger})"),
-        summary: if trimmed.is_empty() {
-            "Aucun détail retourné par le modèle.".to_string()
-        } else {
-            trimmed.to_string()
-        },
-        action_taken: "Aucune".to_string(),
-        next_step: "Vérification manuelle si nécessaire".to_string(),
-        tool_calls,
-        evidence: Vec::new(),
+        })
     }
 }
 
@@ -1115,6 +1194,29 @@ mod tests {
         );
         ground_report(&mut invented, corpus);
         assert!(invented.evidence.is_empty() && invented.summary.starts_with("[Non étayé"));
+    }
+
+    #[test]
+    fn invalid_json_is_detected_for_the_grammar_retry() {
+        // shape seen live: raw JSON fragments pasted inside the evidence array
+        let broken = r#"{"severity":"critical","title":"OOM","summary":"x","evidence":["containers":[{"name":"app"}]"]}"#;
+        assert!(parse_report_json(broken, "h", 1).is_none());
+        assert!(parse_report_json("pas de json", "h", 1).is_none());
+        assert!(
+            parse_report_json(
+                r#"{"severity":"info","title":"t","summary":"s","evidence":[],"next_step":"n"}"#,
+                "h",
+                1
+            )
+            .is_some()
+        );
+        assert!(
+            report_response_format()["json_schema"]["schema"]["required"]
+                .as_array()
+                .unwrap()
+                .len()
+                >= 4
+        );
     }
 
     #[test]
